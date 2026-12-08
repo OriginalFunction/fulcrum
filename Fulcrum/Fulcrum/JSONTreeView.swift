@@ -54,6 +54,7 @@ struct JSONTreeView: View {
 /// nested node's fold state is throwaway view state, same as any other
 /// disclosure triangle in the app.
 private struct JSONNodeView: View {
+    @Environment(\.logTextSize) private var textSize
     enum Key {
         case field(String)
         case index(Int)
@@ -116,7 +117,7 @@ private struct JSONNodeView: View {
                 Text(collapsedSummary).foregroundStyle(Theme.textSecondary)
             }
         }
-        .padding(.leading, CGFloat(depth) * Self.indentStep)
+        .padding(.leading, CGFloat(depth) * Self.indentStep * textSize.scale)
         .contextMenu { copyMenu }
     }
 
@@ -126,7 +127,7 @@ private struct JSONNodeView: View {
             keyLabel
             valueText
         }
-        .padding(.leading, CGFloat(depth) * Self.indentStep)
+        .padding(.leading, CGFloat(depth) * Self.indentStep * textSize.scale)
         .contextMenu { copyMenu }
     }
 
@@ -143,9 +144,9 @@ private struct JSONNodeView: View {
         } label: {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                .font(.caption2)
+                .font(textSize.smallFont)
                 .foregroundStyle(Theme.textSecondary)
-                .frame(width: Self.chevronSlot, height: Self.chevronSlot)
+                .frame(width: Self.chevronSlot * textSize.scale, height: Self.chevronSlot * textSize.scale)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -155,7 +156,7 @@ private struct JSONNodeView: View {
     /// leaf keys line up under container keys at the same depth instead of
     /// drifting left by the chevron's width.
     private var chevronSpacer: some View {
-        Color.clear.frame(width: Self.chevronSlot, height: Self.chevronSlot)
+        Color.clear.frame(width: Self.chevronSlot * textSize.scale, height: Self.chevronSlot * textSize.scale)
     }
 
     @ViewBuilder

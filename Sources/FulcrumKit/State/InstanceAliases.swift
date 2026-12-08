@@ -10,7 +10,7 @@ import Foundation
 /// path is the only thing here that means "the same project" across a
 /// restart, so it is the only thing an alias can survive one keyed on.
 ///
-/// A pure value type — like `ResourceFilter`, which `DashboardModel` holds as
+/// A pure value type — like `ResourceFilter`, which `ProjectModel` holds as
 /// a plain stored `var` — so it can be constructed, mutated, and asserted on
 /// in tests without any UserDefaults or other I/O in the loop. `AppModel`
 /// holds the live instance of this and persists it on every mutation via
@@ -43,7 +43,7 @@ public struct InstanceAliases: Equatable, Sendable {
     /// The ONE place alias → fallback precedence is decided, for anything
     /// identified by an optional Tiltfile path — a live `InstanceStore`
     /// (`InstanceStore.displayName(aliases:)`) and a stopped `RecentProject`
-    /// (`SidebarItem.build`) both delegate to this rather than each
+    /// (`WelcomeProjectList.build`) both delegate to this rather than each
     /// re-deriving `alias ?? fallback` on their own, so the two cannot
     /// silently drift apart. `path` is optional because the caller may not
     /// have one yet (an unresolved Tiltfile key); `fallback` is whatever

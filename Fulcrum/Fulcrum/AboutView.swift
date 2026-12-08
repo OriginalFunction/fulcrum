@@ -4,10 +4,7 @@ import AppKit
 /// The status menu's "About Fulcrum" window: name, version, build number,
 /// and a link to the download site — the first thirty seconds' way of
 /// answering "what version am I running" when someone reports a problem.
-/// Reachable only from the status menu (see `MenuBarController`), since
-/// Fulcrum's own main menu bar exists solely while the dashboard window is
-/// open — an accessory app has no other place this could live that is
-/// always available.
+/// Reachable only from the status menu (see `MenuBarController`).
 struct AboutView: View {
     /// The app's home on the web — also where "Check for Updates…" sends the
     /// user. See `MenuBarController`'s doc comment on that command for why

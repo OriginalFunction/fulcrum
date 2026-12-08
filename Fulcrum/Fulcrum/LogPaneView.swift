@@ -12,28 +12,94 @@ enum LogTimeFormat {
 }
 
 /// The log pane: `LogFilterBarView` above a scrolling, auto-following list of
-/// `dashboard.logPane.filteredLines`.
+/// the pane's rows.
 ///
 /// Owns none of the streaming or filtering logic — that's all
 /// `LogPaneModel`, in `FulcrumKit`, where it's tested. This view is the
-/// "untestable half" `ResourceTableView`'s own doc comment describes: layout,
+/// "untestable half" `ResourceTreeView`'s own doc comment describes: layout,
 /// `AttributedString` colouring, and the scroll-position plumbing that feeds
 /// `LogPaneModel.scrollPositionChanged(isAtBottom:)`.
+///
+/// Takes a `LogPaneModel` DIRECTLY (Task 14) rather than reaching through
+/// `DashboardModel` the way it did through Task 13 — the same pane rendering
+/// had two callers with two different sources for one, until Task 16 deleted
+/// the first: the shared dashboard's single dashboard-wide `dashboard.logPane`
+/// (`DashboardWindow`, deleted in Task 16), and each project window's
+/// per-tab `LogRouter.pane(for:)` (`TabContentView`), which has no
+/// `DashboardModel` at all and is this view's only caller now.
+/// `healthByName`/`selectedResourceName`/`clearSelectedResource` are the
+/// three other things the old signature pulled off `dashboard` — handed in
+/// separately so this view never depended on which caller it was, which is
+/// exactly what let it outlive the first one.
+///
+/// What did NOT move, back when both callers existed: the "point this pane
+/// at an instance and keep it there" (`LogPaneModel.follow(_:)`) and "apply
+/// the live scrollback setting" triggers. Both were dashboard-only concepts —
+/// a router-fed pane never calls `follow(_:)` at all (see `LogRouter`'s own
+/// doc comment: there is no per-pane stream to follow, only the one
+/// per-project stream the router demultiplexes) — so they stayed exactly
+/// where they were `.onChange`s firing, one level up in `DashboardWindow.logPane`,
+/// which was their only caller. Both were deleted along with that file in
+/// Task 16, not carried anywhere else — nothing left calls `follow(_:)` in
+/// production; see that task's report.
 struct LogPaneView: View {
-    @Bindable var dashboard: DashboardModel
+    @Bindable var pane: LogPaneModel
     let settings: SettingsStore
+    /// Per-line resource health for the border colour —
+    /// `ProjectModel.resourceHealthByName`, the only owner of this pane's
+    /// resource list left after Task 16 retired `DashboardModel`. That
+    /// property's own doc comment explains why this must be computed fresh
+    /// by the caller on every access rather than cached here.
+    let healthByName: [String: ResourceHealth]
+    /// The shared dashboard's "scoped to one resource" chip
+    /// (`DashboardModel.selectedResourceName`, retired along with that type
+    /// in Task 16) — `nil` wherever that concept does not apply, which as of
+    /// Task 14 was every router-fed pane (`TabContentView`) and, after Task
+    /// 16, is every remaining caller: a resource tab is already scoped to
+    /// its own resource by construction (`LogRouter.ingest(_:)`), not by
+    /// `LogPaneModel.filter.resource`, so there is nothing here for a "Show
+    /// all resources" chip to mean.
+    let selectedResourceName: String?
+    /// Forwarded to `LogFilterBarView`'s "Show all resources" button. Never
+    /// called wherever `selectedResourceName` is `nil` — see that
+    /// parameter's own doc comment.
+    let clearSelectedResource: () -> Void
 
     /// The sentinel row's stable id — `LazyVStack`'s trailing marker, both
     /// what `scrollTo` targets and what `onAppear`/`onDisappear` watch to
     /// decide whether the visible region currently includes the bottom.
     private static let bottomID = "log-pane-bottom"
 
-    private var pane: LogPaneModel { dashboard.logPane }
+    /// Measured width of the log content area, updated once at the pane level
+    /// via `.onGeometryChange` (never per row). Defaults to the 900x600 window's
+    /// log pane width so the first frame lays out compactly before geometry
+    /// reports.
+    @State private var paneWidth: CGFloat = LogColumnLayout.defaultPaneWidth
 
     var body: some View {
+        // Read once per render pass here, not once per row inside
+        // `LogLineRow`/`LogBlockRow` below — the caller's `resourceHealthByName`
+        // (`ProjectModel`'s, the only one left after Task 16) reduces its
+        // resource list fresh on every access (deliberately, so it's never
+        // stale; see that type's doc comment), so building it once keeps this
+        // pass O(resources + lines) rather than O(resources × lines), and lets
+        // `LogColumnLayout` size the Resource column from the same O(resources)
+        // snapshot without ever walking `pane.rows`. This read is also what
+        // makes the border colour live: it subscribes this view's body to the
+        // same `@Observable` resource list the caller itself reads, so a
+        // resource's health changing re-renders this pane with no explicit
+        // refresh call anywhere.
+        let healthByName = self.healthByName
+        let layout = LogColumnLayout.compute(
+            paneWidth: Double(paneWidth),
+            scope: pane.scope,
+            filteredResource: pane.filter.resource ?? selectedResourceName,
+            resourceNames: healthByName.keys,
+            textSize: settings.logTextSize
+        )
         VStack(spacing: 0) {
-            LogFilterBarView(pane: pane, dashboard: dashboard)
-            LogColumnHeaderView()
+            LogFilterBarView(pane: pane, selectedResourceName: selectedResourceName, clearSelectedResource: clearSelectedResource)
+            LogColumnHeaderView(layout: layout)
             if let message = pane.droppedLinesMessage {
                 banner(systemImage: "xmark.bin", text: message)
             }
@@ -41,7 +107,14 @@ struct LogPaneView: View {
                 banner(systemImage: "exclamationmark.triangle", text: "Log stream ended: \(error)")
             }
             HStack(spacing: 0) {
-                content
+                content(layout: layout, healthByName: healthByName)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width.rounded(.down)
+                    } action: { newWidth in
+                        if newWidth > 0, newWidth != paneWidth {
+                            paneWidth = newWidth
+                        }
+                    }
                 // Task 6: the detail-pane presentation. Gated on the
                 // SETTING here, in the view — `LogPaneModel` itself has no
                 // notion of `.inline` vs `.detailPane` (see
@@ -54,10 +127,12 @@ struct LogPaneView: View {
                 }
             }
         }
+        .environment(\.logTextSize, settings.logTextSize)
+        .font(settings.logTextSize.captionFont)
         .background(logBackground)
         // `.preferredColorScheme` here is scoped to just this pane's subtree,
-        // not the window root `DashboardWindow` deliberately avoids setting
-        // one on (see that file's comment) — this is the one place Fulcrum
+        // not the window root `ProjectWindow` sets one on — this is the one
+        // place Fulcrum
         // intentionally overrides System/Light mode locally, which is what
         // lets `logPaneAppearance == .alwaysDark` keep the pane's terminal
         // look regardless of the app's own appearance, by resolving every
@@ -65,28 +140,6 @@ struct LogPaneView: View {
         // through their existing dark variant instead of needing a second,
         // pane-only set of assets.
         .preferredColorScheme(settings.logPaneAppearance == .alwaysDark ? .dark : nil)
-        // Fires exactly once per hosted view, plus whenever the SELECTION
-        // changes while the window is open — and that is all it can be relied
-        // on for. Reopening a closed-but-not-released window reuses this same
-        // view, so `initial: true` does NOT fire a second time (measured on a
-        // Release build: no `onAppear`, no `onChange`, no `body` at all on the
-        // second open). Restarting the stream when the window comes back is
-        // `DashboardWindowController.show()`'s job, via
-        // `DashboardModel.dashboardWindowDidBecomeVisible()`.
-        .onChange(of: dashboard.selectedInstance?.id, initial: true) { _, _ in
-            pane.follow(dashboard.selectedInstance)
-        }
-        // `SettingsStore` is a separate `@Observable`, so nothing inside
-        // `DashboardModel` can react to the picker moving on its own — a
-        // view's `body` re-evaluating is the only hook there is (same reason
-        // the `follow` line above exists). The decision itself lives in
-        // `DashboardModel.applyLogScrollbackSetting()`, where it is testable;
-        // this is only the trigger. It applies to the LIVE buffer, mid-stream
-        // — see `LogPaneModel.setCapacity(_:)` for what that does and does
-        // not disturb.
-        .onChange(of: settings.logScrollback, initial: true) { _, _ in
-            dashboard.applyLogScrollbackSetting()
-        }
     }
 
     private var logBackground: Color {
@@ -99,7 +152,7 @@ struct LogPaneView: View {
             Image(systemName: systemImage)
             Text(text)
         }
-        .font(.caption2)
+        .font(settings.logTextSize.smallFont)
         .foregroundStyle(Theme.textSecondary)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
@@ -119,28 +172,22 @@ struct LogPaneView: View {
     /// comment on why a second recompute per render is exactly what must not
     /// happen here.
     @ViewBuilder
-    private var content: some View {
+    private func content(
+        layout: LogColumnLayout,
+        healthByName: [String: ResourceHealth]
+    ) -> some View {
         if let state = pane.emptyState {
             emptyStateView(for: state)
         } else {
-            logList
+            logList(layout: layout, healthByName: healthByName)
         }
     }
 
-    private var logList: some View {
-        // Read once per render pass here, not once per row inside
-        // `LogLineRow`/`LogBlockRow` below — `dashboard.resourceHealthByName`
-        // reduces `visibleResources` fresh on every access (deliberately, so
-        // it's never stale; see its doc comment), so building it once and
-        // having each of up to ~5,000 rows do an O(1) dictionary lookup into
-        // the result keeps this pass O(resources + lines) rather than
-        // O(resources × lines). This read is also what makes the border
-        // colour live: it subscribes this view's body to the same
-        // `@Observable` `InstanceStore.resources` DashboardModel itself
-        // reads, so a resource's health changing re-renders this pane with
-        // no explicit refresh call anywhere.
-        let healthByName = dashboard.resourceHealthByName
-        return ScrollViewReader { proxy in
+    private func logList(
+        layout: LogColumnLayout,
+        healthByName: [String: ResourceHealth]
+    ) -> some View {
+        ScrollViewReader { proxy in
             ScrollView {
                 // `pane.rows` — `JSONBlock.detect(in:)` + filtering, cached
                 // on the model — rather than `pane.filteredLines`: this is
@@ -158,6 +205,7 @@ struct LogPaneView: View {
                             // a whole-buffer scan back into every render.
                             severity: scored.severity,
                             health: health(for: scored.row, in: healthByName),
+                            layout: layout,
                             pane: pane,
                             settings: settings
                         )
@@ -174,9 +222,9 @@ struct LogPaneView: View {
                         .onAppear { pane.scrollPositionChanged(isAtBottom: true) }
                         .onDisappear { pane.scrollPositionChanged(isAtBottom: false) }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, LogColumnLayout.horizontalPadding)
                 .padding(.vertical, 4)
-                .font(.system(.caption, design: .monospaced))
+                .font(settings.logTextSize.font)
             }
             .textSelection(.enabled)
             .onChange(of: pane.rows.count) { _, _ in
@@ -214,7 +262,7 @@ struct LogPaneView: View {
     /// wording for a case that has already been decided, never re-derives
     /// one from `pane`'s booleans itself.
     ///
-    /// Mirrors `ResourceTableView.emptyState`'s layout (a title over an
+    /// Mirrors `ResourceTreeView.emptyStateView`'s layout (a title over an
     /// optional detail line, centred in the space the content would
     /// otherwise fill) — the same class of gap, the same look, so the two
     /// panes read as one app's convention rather than two.
@@ -224,7 +272,7 @@ struct LogPaneView: View {
                 .foregroundStyle(Theme.textSecondary)
             if let detail = detail(for: state) {
                 Text(detail)
-                    .font(.caption)
+                    .font(settings.logTextSize.captionFont)
                     .foregroundStyle(Theme.textSecondary)
                     .multilineTextAlignment(.center)
             }
@@ -270,7 +318,7 @@ struct LogPaneView: View {
         var waysOut: [String] = []
 
         if cause.contains(.resourceScope) {
-            let name = dashboard.selectedResourceName ?? "the selected resource"
+            let name = selectedResourceName ?? "the selected resource"
             reasons.append("the resource scope (“\(name)”)")
             waysOut.append("“Show all resources”")
         }
@@ -303,7 +351,7 @@ struct LogPaneView: View {
         case .line(let buffered): resource = buffered.line.resource
         case .block(_, let lines): resource = lines.first?.line.resource ?? ""
         }
-        return DashboardModel.health(forResourceNamed: resource, in: healthByName)
+        return ResourceHealth.health(forResourceNamed: resource, in: healthByName)
     }
 
     /// The affordance the brief calls "the part users will judge": shown the
@@ -317,41 +365,13 @@ struct LogPaneView: View {
             withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
         } label: {
             Label("Jump to Latest", systemImage: "arrow.down.circle.fill")
-                .font(.caption)
+                .font(settings.logTextSize.captionFont)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
         }
         .buttonStyle(.borderedProminent)
         .padding(10)
     }
-}
-
-/// Column widths shared between `LogColumnHeaderView`'s labels and
-/// `LogLineRow`'s cells, so the two line up down the page. A fixed
-/// `resourceWidth` (rather than sizing to content) is deliberate — a ragged
-/// left edge on the message column, from one row's resource name being
-/// wider than the next's, would be worse than the truncation it avoids.
-private enum LogColumnLayout {
-    /// A 3pt left-edge bar, tinted by the emitting resource's health
-    /// (`Theme.color(for: ResourceHealth)`) or left `.clear` for a neutral
-    /// line — reserved in both the header and every row so a coloured row
-    /// next to an uncoloured one never shifts the columns after it.
-    static let borderWidth: CGFloat = 3
-    /// Fits `HH:mm:ss` (8 monospaced glyphs) with a little breathing room.
-    static let timeWidth: CGFloat = 64
-    /// Wide enough for real resource names without truncating — measured
-    /// against the longest observed, `northwind-render-shared-build` (29
-    /// characters); `tenant-metrics-collection` (26) and `tenant-metrics-api`
-    /// (19) — the pair that were indistinguishable at the old 90pt column —
-    /// both fit clear of each other too. Still `.lineLimit(1)` for the rare
-    /// name that exceeds even this, with a `.help()` tooltip carrying the
-    /// full name so truncation there stays recoverable.
-    static let resourceWidth: CGFloat = 220
-    /// Where the "Message" column visually starts — border + time +
-    /// resource, plus the row's own 6pt inter-column spacing three times
-    /// over. Used to indent `LogBlockRow`'s expanded inline tree so it lines
-    /// up under the message column rather than the page's left edge.
-    static let messageLeadingIndent: CGFloat = borderWidth + timeWidth + resourceWidth + 18
 }
 
 /// Reserves the border column's WIDTH at the head of a `.firstTextBaseline`
@@ -403,33 +423,42 @@ private extension View {
 }
 
 /// The pane's column labels, directly beneath the filter bar — without them
-/// the three columns relied on position alone. Styled after
-/// `ResourceTableView`'s own header chrome (see this file's `banner(...)`,
-/// which already uses the identical `Theme.chrome` background and separator
-/// pattern) so the two panes read as one app's tables, not two.
+/// the columns relied on position alone. Styled after this file's own
+/// `banner(...)`, which already uses the identical `Theme.chrome` background
+/// and separator pattern) so the panes in this window read as one app's
+/// tables, not several.
 private struct LogColumnHeaderView: View {
+    @Environment(\.logTextSize) private var textSize
+    let layout: LogColumnLayout
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: LogColumnLayout.columnSpacing) {
             BorderColumnSpacer()
             Text("Time")
-                .frame(width: LogColumnLayout.timeWidth, alignment: .leading)
-            Text("Resource")
-                .frame(width: LogColumnLayout.resourceWidth, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: layout.timeWidth, alignment: .leading)
+            if let resourceWidth = layout.resourceWidth {
+                Text("Resource")
+                    .lineLimit(1)
+                    .frame(width: resourceWidth, alignment: .leading)
+            }
             Text("Message")
         }
-        .font(.caption2.weight(.semibold))
+        .font(textSize.smallFont.weight(.semibold))
         .foregroundStyle(Theme.textSecondary)
         // `BorderColumnSpacer` is what keeps this header the height of its own
         // labels. A bare `Color.clear.frame(width:)` here — which is what this
         // was — is vertically greedy, and the header sits in a `VStack` beside
         // a greedy `ScrollView`, so the unconstrained height once let it claim
-        // ~400pt of the pane. `.fixedSize` clamped the height back but not the
-        // baseline: measured offscreen it still pushed these labels 3pt below
-        // centre in their own chrome band, leaving their descenders 1pt off
-        // the bottom edge. The zero-height spacer fixes both, and this stays
-        // as the guard it has been since that ~400pt build.
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 8)
+        // ~400pt of the pane. The zero-height spacer fixes both that and the
+        // baseline (a `.fixedSize` clamped the height but still sat the labels
+        // 3pt low). Do not put `.fixedSize(horizontal: false, vertical: true)`
+        // back. On macOS 27 it kept the inspector's NSSplitView dirty: 766
+        // `-layout` calls against 14 without it, and AppKit's
+        // "layoutSubtreeIfNeeded continued for 300 iterations" warning
+        // (FUL-23). The height it publishes depends on the width that split
+        // view is still negotiating.
+        .padding(.horizontal, LogColumnLayout.horizontalPadding)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.chrome)
@@ -440,15 +469,16 @@ private struct LogColumnHeaderView: View {
 }
 
 /// One log line: a left-edge bar tinted by the emitting resource's health,
-/// then time, resource (tinted by level), then the ANSI-coloured message.
-/// Message text wraps rather than truncating — a log pane that clips a long
-/// line to save space is the same "truncation looks like completeness"
+/// then time, optional resource (tinted by level), then the ANSI-coloured
+/// message. Message text wraps rather than truncating — a log pane that clips a
+/// long line to save space is the same "truncation looks like completeness"
 /// failure `droppedLinesMessage` exists to avoid at the buffer level, just
 /// one row down.
 ///
 /// The border and the resource text colour are deliberately two different
 /// dimensions, both wanted: the border says "this resource is failing" (this
-/// row's `health`, from `DashboardModel.health(forResourceNamed:in:)`), the
+/// row's `health`, from `ResourceHealth.health(forResourceNamed:in:)` —
+/// relocated there in Task 16, see that function's own doc comment), the
 /// text says "this line is an error" (`line.level`) — a healthy resource can
 /// still log an individual error line, and a failing resource's routine info
 /// lines are still worth flagging by their source.
@@ -459,18 +489,24 @@ private struct LogLineRow: View {
     /// `dashboard.resourceHealthByName` — both render with no border colour,
     /// never green, which would falsely read as healthy.
     let health: ResourceHealth?
+    let layout: LogColumnLayout
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: LogColumnLayout.columnSpacing) {
             BorderColumnSpacer()
             Text(LogTimeFormat.formatter.string(from: line.time))
                 .foregroundStyle(Theme.textSecondary)
-                .frame(width: LogColumnLayout.timeWidth, alignment: .leading)
-            Text(line.resource.isEmpty ? "tilt" : line.resource)
-                .foregroundStyle(Theme.color(for: line.level))
                 .lineLimit(1)
-                .frame(width: LogColumnLayout.resourceWidth, alignment: .leading)
-                .help(line.resource.isEmpty ? "tilt" : line.resource)
+                .frame(width: layout.timeWidth, alignment: .leading)
+            if let resourceWidth = layout.resourceWidth {
+                let resourceLabel = line.resource.isEmpty ? "tilt" : line.resource
+                Text(resourceLabel)
+                    .foregroundStyle(Theme.color(for: line.level))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: resourceWidth, alignment: .leading)
+                    .help(resourceLabel)
+            }
             Text(attributedMessage)
                 .textSelection(.enabled)
         }
@@ -528,6 +564,7 @@ private struct LogRowView: View {
     /// and handed down — this view never asks for it itself.
     let severity: LogSeverity
     let health: ResourceHealth?
+    let layout: LogColumnLayout
     let pane: LogPaneModel
     let settings: SettingsStore
 
@@ -544,7 +581,7 @@ private struct LogRowView: View {
     private var rowContent: some View {
         switch row {
         case .line(let buffered):
-            LogLineRow(line: buffered.line, health: health)
+            LogLineRow(line: buffered.line, health: health, layout: layout)
         case .block(let block, let lines):
             // `row.id` rather than an id `LogBlockRow` rebuilds for itself:
             // identity is the row's, and there is exactly one definition of
@@ -553,7 +590,7 @@ private struct LogRowView: View {
             // open.
             LogBlockRow(
                 block: block, rowID: row.id, origin: lines.first?.line,
-                health: health, pane: pane, settings: settings
+                health: health, layout: layout, pane: pane, settings: settings
             )
         }
     }
@@ -582,6 +619,7 @@ private struct LogBlockRow: View {
     /// The block's first line, whose time/resource/level label the whole row.
     let origin: LogLine?
     let health: ResourceHealth?
+    let layout: LogColumnLayout
     let pane: LogPaneModel
     let settings: SettingsStore
 
@@ -609,7 +647,7 @@ private struct LogBlockRow: View {
             header
             if settings.jsonPresentation == .inline, pane.isExpanded(rowID) {
                 JSONTreeView(value: block.value)
-                    .padding(.leading, LogColumnLayout.messageLeadingIndent)
+                    .padding(.leading, layout.messageLeadingIndent)
             }
         }
         .contextMenu {
@@ -618,21 +656,25 @@ private struct LogBlockRow: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: LogColumnLayout.columnSpacing) {
             BorderColumnSpacer()
             Text(origin.map { LogTimeFormat.formatter.string(from: $0.time) } ?? "")
                 .foregroundStyle(Theme.textSecondary)
-                .frame(width: LogColumnLayout.timeWidth, alignment: .leading)
-            Text(originResourceLabel)
-                .foregroundStyle(origin.map { Theme.color(for: $0.level) } ?? Theme.textPrimary)
                 .lineLimit(1)
-                .frame(width: LogColumnLayout.resourceWidth, alignment: .leading)
-                .help(originResourceLabel)
+                .frame(width: layout.timeWidth, alignment: .leading)
+            if let resourceWidth = layout.resourceWidth {
+                Text(originResourceLabel)
+                    .foregroundStyle(origin.map { Theme.color(for: $0.level) } ?? Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: resourceWidth, alignment: .leading)
+                    .help(originResourceLabel)
+            }
             Button(action: toggle) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.right")
                         .rotationEffect(.degrees(isOpenHere ? 90 : 0))
-                        .font(.caption2)
+                        .font(settings.logTextSize.smallFont)
                         .foregroundStyle(Theme.textSecondary)
                     Text(summaryText)
                         .foregroundStyle(Theme.textPrimary)
@@ -675,4 +717,20 @@ private struct LogBlockRow: View {
             }
         }
     }
+}
+
+// Scoped to the log content; filter controls use interface typography.
+private struct LogTextSizeKey: EnvironmentKey {
+    static let defaultValue = LogTextSize.small
+}
+extension EnvironmentValues {
+    var logTextSize: LogTextSize {
+        get { self[LogTextSizeKey.self] }
+        set { self[LogTextSizeKey.self] = newValue }
+    }
+}
+extension LogTextSize {
+    var font: Font { .system(size: pointSize, design: .monospaced) }
+    var captionFont: Font { .system(size: pointSize) }
+    var smallFont: Font { .system(size: pointSize * 0.9) }
 }

@@ -9,8 +9,7 @@ import FulcrumKit
 /// here: what `nil` health *means* — "not running", "connecting", "an
 /// aggregate with nothing running" — depends on context this view does not
 /// have, and that mapping lives in `FulcrumKit` where it is testable. See
-/// `SidebarItem.statusLabel`, `Resource.statusLabel`, and
-/// `DashboardModel.statusStripLabel`.
+/// `Resource.statusLabel` and `ProjectModel.statusStripLabel`.
 struct StatusChip: View {
     let health: ResourceHealth?
     let label: String

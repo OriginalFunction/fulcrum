@@ -191,6 +191,9 @@ public enum LogScrollback: String, CaseIterable, Sendable {
 @Observable
 @MainActor
 public final class SettingsStore {
+    nonisolated static let alertsOnTopKey = "alertsOnTop"
+    nonisolated static let showDisabledKey = "showDisabled"
+
     private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = .standard) {
@@ -201,12 +204,14 @@ public final class SettingsStore {
         self.appearance = Self.read(defaults, "appearance", default: .system)
         self.logPaneAppearance = Self.read(defaults, "logPaneAppearance", default: .followTheme)
         self.jsonPresentation = Self.read(defaults, "jsonPresentation", default: .inline)
+        self.interfaceTextSize = Self.read(defaults, "interfaceTextSize", default: .standard)
+        self.logTextSize = Self.read(defaults, "logTextSize", default: .small)
         self.logScrollback = Self.read(defaults, "logScrollback", default: .lines1000)
         self.logPaneHeight = defaults.object(forKey: "logPaneHeight") != nil
             ? defaults.double(forKey: "logPaneHeight") : Self.defaultLogPaneHeight
         self.launchAtLogin = defaults.bool(forKey: "launchAtLogin")
-        self.alertsOnTop = defaults.bool(forKey: "alertsOnTop")
-        self.showDisabled = defaults.bool(forKey: "showDisabled")
+        self.alertsOnTop = defaults.bool(forKey: Self.alertsOnTopKey)
+        self.showDisabled = defaults.bool(forKey: Self.showDisabledKey)
     }
 
     public var iconMode: MenuBarIconMode {
@@ -224,6 +229,14 @@ public final class SettingsStore {
 
     public var appearance: AppearanceMode {
         didSet { defaults.set(appearance.rawValue, forKey: "appearance") }
+    }
+
+    public var interfaceTextSize: InterfaceTextSize {
+        didSet { defaults.set(interfaceTextSize.rawValue, forKey: "interfaceTextSize") }
+    }
+
+    public var logTextSize: LogTextSize {
+        didSet { defaults.set(logTextSize.rawValue, forKey: "logTextSize") }
     }
 
     public var logPaneAppearance: LogPaneAppearance {
@@ -291,21 +304,20 @@ public final class SettingsStore {
         didSet { defaults.set(launchAtLogin, forKey: "launchAtLogin") }
     }
 
-    /// The dashboard filter bar's "Alerts on top" toggle. This — not
-    /// `DashboardModel.filter` — is the single source of truth: `filter` is
-    /// a computed property that reads and writes this directly, on every
-    /// access, so there is no separate copy that could drift out of step.
+    /// App-wide "Alerts on top" preference for every open project window's
+    /// resource tree (`ProjectModel.filter.alertsOnTop`). Same `UserDefaults`
+    /// key (`alertsOnTop`) as 1.1 so upgrades keep the user's choice.
     /// Same plain-`Bool` pattern as `launchAtLogin`, since there is no
     /// "unrecognised value" case for a `Bool` to fall back from.
     public var alertsOnTop: Bool {
-        didSet { defaults.set(alertsOnTop, forKey: "alertsOnTop") }
+        didSet { defaults.set(alertsOnTop, forKey: Self.alertsOnTopKey) }
     }
 
-    /// The dashboard filter bar's "Show disabled" toggle — see
-    /// `alertsOnTop`'s doc comment for the source-of-truth relationship with
-    /// `DashboardModel.filter`, which holds identically for this one.
+    /// App-wide "Show disabled" preference for every open project window's
+    /// resource tree (`ProjectModel.filter.showDisabled`). Same `UserDefaults`
+    /// key (`showDisabled`) as 1.1 so upgrades keep the user's choice.
     public var showDisabled: Bool {
-        didSet { defaults.set(showDisabled, forKey: "showDisabled") }
+        didSet { defaults.set(showDisabled, forKey: Self.showDisabledKey) }
     }
 
     /// An unrecognised stored value falls back to the default rather than crashing —

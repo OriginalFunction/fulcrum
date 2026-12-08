@@ -33,6 +33,18 @@ final class StubLogStreaming: LogStreaming, @unchecked Sendable {
     /// Instance ids whose streams must take a while to *report* that they
     /// terminated — see `delayTerminationReporting(for:by:)`.
     private var terminationDelays: [TiltInstance.InstanceID: Duration] = [:]
+    /// Canned answers for `history(instance:scope:tail:)`, keyed by scope —
+    /// armed with `stubHistory(_:for:)`. `nil`/absent reads as "no lines",
+    /// the same as a scope `tilt` genuinely has nothing retained for.
+    private var historyAnswers: [LogScope: [LogLine]] = [:]
+    /// Every recorded `history(...)` call, in order — lets a test assert
+    /// what `tail` bound a request carried, and, for `.wholeInstance`, that
+    /// it was asked at all.
+    private var recordedHistoryCalls: [(scope: LogScope, tail: Int)] = []
+    /// Scopes whose `history(...)` call must not return until
+    /// `releaseHistory(for:)` unblocks it — see that method's doc comment.
+    private var gatedScopes: Set<LogScope> = []
+    private var waitingContinuations: [LogScope: [CheckedContinuation<Void, Never>]] = [:]
 
     var streamedInstanceCount: Int { lock.withLock { recordedInstances.count } }
     var mostRecentlyStreamedInstanceID: TiltInstance.InstanceID? { lock.withLock { recordedInstances.last } }
@@ -91,6 +103,54 @@ final class StubLogStreaming: LogStreaming, @unchecked Sendable {
 
     func fail(_ id: TiltInstance.InstanceID, error: any Error) {
         lock.withLock { continuations[id] }?.finish(throwing: error)
+    }
+
+    // MARK: - history(instance:scope:tail:)
+    //
+    // Added for Task 14, which is the first caller of `history` outside
+    // `LogStreamer` itself — see `LogStreaming`'s own doc comment for why
+    // this is now a hard protocol requirement rather than a throwing
+    // default this type could have kept silently inheriting. Re-keyed from
+    // resource name to `LogScope` for Task 4, which extended `history` to
+    // take a whole scope (several resource names, or none for
+    // whole-instance) rather than exactly one.
+
+    var historyCalls: [(scope: LogScope, tail: Int)] { lock.withLock { recordedHistoryCalls } }
+
+    func stubHistory(_ lines: [LogLine], for scope: LogScope) {
+        lock.withLock { historyAnswers[scope] = lines }
+    }
+
+    /// Makes the NEXT (and every subsequent) `history(...)` call for
+    /// `scope` block until `releaseHistory(for:)` is called — lets a test
+    /// observe state (e.g. a tab closing) that must happen WHILE a backfill
+    /// fetch is still in flight, deterministically rather than by racing a
+    /// timer.
+    func gateHistory(for scope: LogScope) {
+        lock.withLock { _ = gatedScopes.insert(scope) }
+    }
+
+    func releaseHistory(for scope: LogScope) {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            gatedScopes.remove(scope)
+            let waiting = waitingContinuations[scope] ?? []
+            waitingContinuations[scope] = nil
+            return waiting
+        }
+        for continuation in waiters { continuation.resume() }
+    }
+
+    func history(instance: TiltInstance, scope: LogScope, tail: Int) async throws -> [LogLine] {
+        lock.withLock { recordedHistoryCalls.append((scope, tail)) }
+        guard tail > 0 else {
+            throw TiltActionError.invalidArgument("A log history fetch needs a positive tail bound, got \(tail).")
+        }
+        if lock.withLock({ gatedScopes.contains(scope) }) {
+            await withCheckedContinuation { continuation in
+                lock.withLock { waitingContinuations[scope, default: []].append(continuation) }
+            }
+        }
+        return lock.withLock { historyAnswers[scope] ?? [] }
     }
 }
 
@@ -1912,4 +1972,73 @@ private func mutationIsObserved(whileReading read: () -> Void, then mutate: () -
     _ = pane.rows
     #expect(pane.linesCoalescedByLastTick == 0)
     #expect(pane.rowsRecomputeCount == recomputesBefore)
+}
+
+// MARK: - Backfill (`currentLines`, `applyBackfill`)
+
+@Test @MainActor func currentLinesSeesAppendsBeforeTheNextTickPublishesThem() {
+    // `LogRouter`'s backfill wiring reads `currentLines` right after its
+    // `history(...)` fetch resolves, and must see whatever this pane has
+    // already ingested even if the coalescing tick hasn't flushed it to
+    // `lines` yet — otherwise a line already appended looks, to
+    // `BackfillJoin.merge`, like it never arrived.
+    let pane = LogPaneModel(streaming: StubLogStreaming())
+    pane.receive(line(message: "not yet flushed"))
+
+    #expect(pane.lines.isEmpty, "pre-condition: nothing published yet")
+    #expect(pane.currentLines.map(\.message) == ["not yet flushed"])
+}
+
+@Test @MainActor func applyBackfillPrependsHistoryAheadOfExistingLines() {
+    let pane = LogPaneModel(streaming: StubLogStreaming())
+    pane.receive(line(message: "live one"))
+    pane.receive(line(message: "live two"))
+    pane.refreshIfNeeded()
+
+    pane.applyBackfill([line(message: "history one"), line(message: "history two")])
+
+    #expect(pane.lines.map(\.line.message) == ["history one", "history two", "live one", "live two"])
+}
+
+@Test @MainActor func applyBackfillWithEmptyHistoryLeavesExistingLinesUntouched() {
+    let pane = LogPaneModel(streaming: StubLogStreaming())
+    pane.receive(line(message: "live one"))
+    pane.refreshIfNeeded()
+    let before = pane.lines
+
+    pane.applyBackfill([])
+
+    #expect(pane.lines == before)
+}
+
+@Test @MainActor func applyBackfillEvictsTheOldestHistoryFirstWhenOverCapacity() {
+    // Capacity 3, two lines already live, three lines of history: only the
+    // most recent 3 of the combined 5 survive, and history — being OLDER —
+    // is what gets evicted first, the same "keep the most recent" rule
+    // every other eviction in this pane follows.
+    let pane = LogPaneModel(streaming: StubLogStreaming(), capacity: 3)
+    pane.receive(line(message: "live one"))
+    pane.receive(line(message: "live two"))
+    pane.refreshIfNeeded()
+
+    pane.applyBackfill([
+        line(message: "history one"), line(message: "history two"), line(message: "history three"),
+    ])
+
+    #expect(pane.lines.map(\.line.message) == ["history three", "live one", "live two"])
+    #expect(pane.droppedCount == 2)
+}
+
+@Test @MainActor func applyBackfillIsVisibleThroughRowsNotJustLines() {
+    // `rows` is what `LogPaneView` actually renders — a backfill that only
+    // updated `lines` and left the cached `rows` derivation stale would
+    // render the pre-backfill content regardless of what `currentLines` or
+    // `lines` said.
+    let pane = LogPaneModel(streaming: StubLogStreaming())
+    pane.receive(line(message: "live"))
+    pane.refreshIfNeeded()
+
+    pane.applyBackfill([line(message: "history")])
+
+    #expect(pane.rows.flatMap { $0.lines.map(\.line.message) } == ["history", "live"])
 }

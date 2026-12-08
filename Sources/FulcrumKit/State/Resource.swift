@@ -95,10 +95,11 @@ public struct Resource: Sendable, Identifiable, Equatable {
         self.readySince = Self.readySince(status: status)
     }
 
-    /// The resource table's status chip label. Unlike `SidebarItem.statusLabel`,
-    /// `health` here is never absent — a `Resource` only exists once tilt has
-    /// reported on it — so this is a direct pass-through describing this one
-    /// resource's own health.
+    /// The resource table's status chip label. Unlike `WelcomeProjectRow.health`
+    /// (a project row, which may have no health at all — nothing has ever
+    /// run), `health` here is never absent — a `Resource` only exists once
+    /// tilt has reported on it — so this is a direct pass-through describing
+    /// this one resource's own health.
     public var statusLabel: String { health.label }
 
     /// The Last build column's text.

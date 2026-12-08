@@ -5,8 +5,8 @@ import Observation
 ///
 /// A seam, not indirection for its own sake. `RecentsStore` was constructed
 /// directly from a `URL`, so every test that merely needed *a* recents store —
-/// `DashboardModel`, `MenuDescriptor`, `SidebarItem` and alias tests all take
-/// one as a collaborator without caring about persistence — had to invent a
+/// `WelcomeModel`, `MenuDescriptor`, `WelcomeProjectList` and alias tests all
+/// take one as a collaborator without caring about persistence — had to invent a
 /// UUID-named file in `TMPDIR` and then never clean it up. Measured: 1,635
 /// files, 6.7MB, growing ~15 per full-suite run. The same class of damage as
 /// the 1,335 `UserDefaults` suite plists already fixed on this branch, and
@@ -98,6 +98,38 @@ public final class RecentsStore {
         normalise(previousShape: previousShape)
     }
 
+    /// Remembers a project scaffolded by "New Tiltfile" (`NewTiltfileCommand`,
+    /// in the app target) that has never had a running instance to derive a
+    /// port from — `remember(_:)` above can only be reached with a
+    /// `TiltInstance`, so a freshly written Tiltfile the user hasn't started
+    /// yet has no way into this store through that path.
+    ///
+    /// Keyed on the Tiltfile path rather than a port — there is no port yet
+    /// — with `lastPort` set to `0`, a value tilt's own web port (always a
+    /// real, positive TCP port) can never take. That keeps this entry from
+    /// ever being mistaken for a running instance's own row by anything
+    /// that keys off `lastPort`. Once the project actually starts,
+    /// `updateResolvedName` below merges this row away — see its doc
+    /// comment — rather than leaving two rows for the same file.
+    ///
+    /// A no-op if `tiltfilePath` is already known, mirroring
+    /// `ProjectStore.remember(tiltfilePath:displayName:)`'s guard:
+    /// concretely, scaffolding into a directory a broken Recent entry
+    /// already pointed at just lets that entry resolve to `.linked` rather
+    /// than gaining a duplicate row for the same file.
+    public func remember(tiltfilePath: String, displayName: String) {
+        guard !projects.contains(where: { $0.tiltfilePath == tiltfilePath }) else { return }
+        let previousShape = Self.persistedShape(of: projects)
+        projects.append(RecentProject(
+            id: "tiltfile-\(tiltfilePath)",
+            displayName: displayName,
+            lastPort: 0,
+            lastSeen: now(),
+            tiltfilePath: tiltfilePath
+        ))
+        normalise(previousShape: previousShape)
+    }
+
     /// Records the project name and Tiltfile path resolved for the project
     /// last remembered on `port`, so it keeps showing its real name (and
     /// carries a Tiltfile path an alias, "Tilt Down", or "Reveal in Finder"
@@ -111,6 +143,15 @@ public final class RecentsStore {
         guard projects[index].displayName != name || projects[index].tiltfilePath != tiltfilePath else { return }
         projects[index].displayName = name
         projects[index].tiltfilePath = tiltfilePath
+        // A project scaffolded by `remember(tiltfilePath:displayName:)` and
+        // then actually started now has two rows for the same file: this
+        // one, freshly resolved and port-keyed, and the scaffold's own
+        // `lastPort == 0` row for the same path. The scaffold's job — make
+        // the file show up before anything ever ran it — is done, so it is
+        // dropped in favour of this, its one true row, rather than leaving
+        // the same project listed twice.
+        let resolvedID = projects[index].id
+        projects.removeAll { $0.id != resolvedID && $0.lastPort == 0 && $0.tiltfilePath == tiltfilePath }
         save()
     }
 

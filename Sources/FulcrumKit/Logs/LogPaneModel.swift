@@ -33,8 +33,10 @@ public final class LogPaneModel {
     ///
     /// This is NOT the app's default scrollback and has not been since
     /// capacity became a preference: `SettingsStore.logScrollback` is, it
-    /// defaults to 1,000 lines, and `DashboardModel` always passes it here
-    /// explicitly. The remaining callers of this fallback are tests, which
+    /// defaults to 1,000 lines, and every production caller (`LogRouter`,
+    /// and the shared dashboard's `DashboardModel` before Task 16 retired it)
+    /// always passes it here explicitly. The remaining callers of this
+    /// fallback are tests, which
     /// want a buffer roomy enough to exercise `floodedOccupancy` without
     /// spelling a capacity out every time. Left at 5,000 for exactly that
     /// reason rather than lowered to match the shipped default, which would
@@ -209,7 +211,7 @@ public final class LogPaneModel {
     @ObservationIgnored private(set) var linesCoalescedByLastTick = 0
 
     /// The pane's active filter. A plain stored `var`, same pattern as
-    /// `DashboardModel.filter` — the filter bar binds directly to its fields.
+    /// `ProjectModel.filter` — the filter bar binds directly to its fields.
     public var filter = LogFilter()
 
     /// A throttled snapshot of the current stream's lines, oldest first. See
@@ -242,7 +244,7 @@ public final class LogPaneModel {
     /// keyed by `LogRow.ID` — see that type's doc comment for exactly what
     /// identity it is and why it deliberately is not the row's index.
     ///
-    /// Independent state, same shape as `DashboardModel.collapsedGroups`:
+    /// Independent state, same shape as `ProjectModel.collapsedGroups`:
     /// `rows` is re-derived from scratch on every throttled refresh tick
     /// (`refreshIfNeeded()`) and again on every ring-buffer eviction once the
     /// stream passes capacity — neither of those touches this set. Without
@@ -362,9 +364,22 @@ public final class LogPaneModel {
     /// are "buffer is empty" but only one of them is a dead end.
     public private(set) var hasStreamEnded = false
 
-    public init(streaming: any LogStreaming = LogStreamer(), tail: Int = 2_000, capacity: Int = LogPaneModel.defaultCapacity) {
+    /// Which resources this pane represents (`.wholeInstance` for All Logs, or
+    /// the resource set a `LogRouter` tab was opened for). Lets the view decide
+    /// column layout (such as hiding the redundant Resource column on a
+    /// single-resource pane and sizing multi-resource panes from their own
+    /// scoped names) without re-deriving scope from every buffered row.
+    public let scope: LogScope
+
+    public init(
+        streaming: any LogStreaming = LogStreamer(),
+        tail: Int = 2_000,
+        capacity: Int = LogPaneModel.defaultCapacity,
+        scope: LogScope = .wholeInstance
+    ) {
         self.streaming = streaming
         self.tail = tail
+        self.scope = scope
         self.buffer = LogBuffer(capacity: capacity)
     }
 
@@ -497,18 +512,39 @@ public final class LogPaneModel {
             return cached.rows
         }
 
-        let computed = JSONBlock.detect(in: lines).map(ScoredRow.init(scoring:))
+        let (computed, errorCount, braceScans) = incrementalDetector.detect(in: lines)
         detectionRecomputeCount += 1
+        detectionLineScanCount += braceScans
         cachedDetection = (
             generation: linesGeneration,
             rows: computed,
-            // `reduce`, not `count(where:)`: the latter is gated on the Swift
-            // 6 standard library, which back-deploys no further than macOS 15
-            // — this app's floor is 14.
-            errorCount: computed.reduce(into: 0) { total, row in if row.isFailure { total += 1 } }
+            errorCount: errorCount
         )
         return computed
     }
+
+    /// Incrementally derives `detectedRows` from the current `lines`
+    /// snapshot — see `IncrementalRowDetector`'s own doc comment for why a
+    /// tick's cost tracks how many lines are NEW rather than how many the
+    /// buffer holds, and for the multi-line-JSON-block and ring-buffer-
+    /// eviction subtleties that make "just cache per line" wrong.
+    ///
+    /// Reset (never merely left stale) at both places that hand this pane a
+    /// `LogBuffer` with its OWN independent sequence numbering — `follow(_:)`
+    /// starting a fresh buffer, and `applyBackfill(_:)` rebuilding one — since
+    /// this detector's committed state is keyed on sequence numbers from a
+    /// specific buffer's numbering scheme.
+    @ObservationIgnored private var incrementalDetector = IncrementalRowDetector()
+
+    /// Test-only seam alongside `detectionRecomputeCount`: cumulative count of
+    /// lines actually fed into `JSONBlock.detect(in:countingBraceScansInto:)`
+    /// across every recompute so far — NOT how many lines the buffer holds.
+    /// A tick that carries 90 new lines into a 1,000-line buffer should move
+    /// this by roughly 90 (plus `IncrementalRowDetector`'s bounded replay
+    /// margin), never by 1,000 — see
+    /// `RowChurnAttributionTests.anIncrementalTickScansNewLinesNotTheWholeBuffer`,
+    /// the test this seam exists for.
+    @ObservationIgnored private(set) var detectionLineScanCount = 0
 
     /// How many rows in the WHOLE buffer are at `.error` or above, ignoring
     /// every filter — what the filter bar shows as "3 errors".
@@ -570,8 +606,9 @@ public final class LogPaneModel {
         public let rawValue: Int
         public init(rawValue: Int) { self.rawValue = rawValue }
 
-        /// `filter.resource` is set — the table-row scope
-        /// (`DashboardModel.selectedResourceName`, the "Scoped to …" chip).
+        /// `filter.resource` is set — the table-row scope the shared
+        /// dashboard this replaced called `selectedResourceName` (the
+        /// "Scoped to …" chip).
         public static let resourceScope = FilterCause(rawValue: 1 << 0)
         /// `filter.query` is non-blank (`LogFilter.hasTextQuery`).
         public static let textQuery = FilterCause(rawValue: 1 << 1)
@@ -618,8 +655,8 @@ public final class LogPaneModel {
     }
 
     /// The pane's current empty-state DECISION, or `nil` when there is at
-    /// least one row to draw (`rows` is non-empty) — mirrors
-    /// `DashboardModel.emptyState`'s own "non-nil exactly when the thing the
+    /// least one row to draw (`rows` is non-empty) — mirrors the reasoning
+    /// behind `ProjectModel.emptyState`'s own "non-nil exactly when the thing the
     /// view actually draws from is empty" contract, gated on `rows` rather
     /// than `lines` for the identical reason: `rows` is what `LogPaneView`
     /// renders, so this can never say "here's why it's empty" while the view
@@ -687,6 +724,7 @@ public final class LogPaneModel {
         session?.cancel()
         session = nil
         buffer = LogBuffer(capacity: buffer.capacity)
+        incrementalDetector.reset()
         lines = []
         linesGeneration += 1
         droppedCount = 0
@@ -851,8 +889,10 @@ public final class LogPaneModel {
 
     /// Changes how many lines this pane keeps, LIVE — mid-stream, with no
     /// relaunch and without restarting anything. A no-op at the current
-    /// capacity. Driven by `SettingsStore.logScrollback` through
-    /// `DashboardModel.applyLogScrollbackSetting()`.
+    /// capacity. Was driven by `SettingsStore.logScrollback` through
+    /// `DashboardModel.applyLogScrollbackSetting()` before Task 16 retired
+    /// that type; no surviving production caller re-points a live pane's
+    /// capacity at a changed setting yet — see that task's report.
     ///
     /// THE STREAM IS NOT RESTARTED, and that is the whole design constraint
     /// rather than an optimisation. `session`, its `streamTask` and its
@@ -917,9 +957,8 @@ public final class LogPaneModel {
 
     /// The capacity the pane is currently keeping — what
     /// `setCapacity(_:)` last set, or the one it was built with. Exposed so
-    /// `DashboardModel` and `LogPaneModelTests` can assert the wiring
-    /// actually took, rather than inferring it from how many lines happen to
-    /// have arrived.
+    /// callers and `LogPaneModelTests` can assert the wiring actually took,
+    /// rather than inferring it from how many lines happen to have arrived.
     public var capacity: Int { buffer.capacity }
 
     /// Picks the interval the NEXT tick will wait, from how many lines the
@@ -1104,6 +1143,70 @@ public final class LogPaneModel {
         pendingLineCount += 1
     }
 
+    // MARK: - Backfill
+
+    /// An UNTHROTTLED, synchronous snapshot of every line this pane currently
+    /// holds, as plain `LogLine`s — unlike `lines`, this is not gated behind
+    /// the coalescing tick (`refreshIfNeeded()`).
+    ///
+    /// `LogRouter`'s backfill wiring needs the TRUE watermark at the moment a
+    /// `LogStreaming.history(...)` fetch resolves, not whatever `lines` last
+    /// happened to publish up to `activeRefreshInterval` ago. A line already
+    /// appended to the ring buffer but not yet flushed to `lines` would
+    /// otherwise look, to `BackfillJoin.merge`, like it never arrived — and
+    /// `history` would then re-supply a duplicate of it, the exact seam
+    /// duplication backfilling exists to avoid.
+    public var currentLines: [LogLine] { buffer.lines.map(\.line) }
+
+    /// Splices `history` into the FRONT of this pane's buffer, ahead of every
+    /// line already held. `history` must already have been run through
+    /// `BackfillJoin.merge(history:live:)` against `currentLines` BY THE
+    /// CALLER — this method does not deduplicate, it only splices.
+    ///
+    /// Rebuilds the buffer rather than mutating it in place: `LogBuffer` is
+    /// an append-only ring with no "insert at the front" primitive (see its
+    /// own doc comment for why it is shaped that way), and a backfill
+    /// genuinely needs `history`'s lines to sort BEFORE whatever this pane
+    /// already holds — they describe earlier moments in the same stream.
+    /// Capacity and eviction behave exactly as an ordinary sequence of
+    /// `append`s would: if `history.count` plus the lines already held
+    /// exceeds capacity, the OLDEST history lines are the ones evicted,
+    /// which is the same "keep the most recent" rule every other eviction in
+    /// this pane follows.
+    ///
+    /// Every surviving line — history's and the pane's own — is RESTAMPED
+    /// with a fresh sequence number in the rebuilt order. A router-fed pane
+    /// has no `follow(_:)` session and calls this at most once, right after
+    /// `LogRouter` opens its buffer, before the user has had any chance to
+    /// expand a JSON block or land a "jump to next error" on one of its rows
+    /// (`expandedBlockIDs`/`focusedErrorID` are still at their post-`init`
+    /// empty defaults at that point), so there is nothing keyed to the old
+    /// numbers for the renumbering to invalidate.
+    ///
+    /// A no-op for empty `history` — nothing to splice in, and rebuilding the
+    /// buffer only to reassign an equivalent copy would cost an O(buffer)
+    /// pass and a spurious `linesGeneration` bump for zero actual change.
+    public func applyBackfill(_ history: [LogLine]) {
+        guard !history.isEmpty else { return }
+
+        let existing = buffer.lines.map(\.line)
+        var rebuilt = LogBuffer(capacity: buffer.capacity)
+        for line in history { rebuilt.append(line) }
+        for line in existing { rebuilt.append(line) }
+        buffer = rebuilt
+        // Every surviving line was just restamped with a fresh sequence
+        // number in the rebuilt order (see this method's own doc comment) —
+        // `incrementalDetector`'s committed state is keyed on the OLD
+        // buffer's numbering and would silently misalign against the new
+        // one if left in place.
+        incrementalDetector.reset()
+
+        lines = buffer.lines
+        linesGeneration += 1
+        droppedCount = buffer.droppedCount
+        pendingLineCount = 0
+    }
+
     /// Test-only seam: the task currently draining the active stream, so
     /// tests can `await` its completion deterministically (`.value`) instead
     /// of polling or sleeping for a background consumer to catch up.
@@ -1120,11 +1223,12 @@ public final class LogPaneModel {
     /// the moment `follow(_:)` was last called with a non-nil instance,
     /// until `follow(nil)` is called.
     ///
-    /// `DashboardModel` reads this before re-pointing the pane at whatever
-    /// is now selected (an explicit sidebar pick, or discovery reconciling
-    /// the live instance set): re-pointing an already-active pane is
-    /// correct, but *starting* one on its own the first time is not this
-    /// class's call to make — that belongs to the dashboard window actually
+    /// The shared dashboard this replaced (`DashboardModel`, retired in
+    /// Task 16) read this before re-pointing the pane at whatever was newly
+    /// selected (an explicit sidebar pick, or discovery reconciling the live
+    /// instance set): re-pointing an already-active pane is correct, but
+    /// *starting* one on its own the first time is not this class's call to
+    /// make — that belonged to the dashboard window actually
     /// being open, which is what `LogPaneView`'s own
     /// `onChange(..., initial: true)` represents. Without this guard, a
     /// discovery tick would start a `tilt logs --follow` child for whatever
@@ -1133,10 +1237,10 @@ public final class LogPaneModel {
     public var isFollowingAnInstance: Bool { currentInstanceID != nil }
 
     /// The instance `follow(_:)` last pointed the stream at, or `nil` before
-    /// the first call (or after `follow(nil)`). Read by
-    /// `DashboardModel.followSelectedInstanceLogs()` to tell a genuine
-    /// change of followed instance apart from a no-op re-resolution to the
-    /// same one — see that method's doc comment for why the distinction
-    /// matters.
+    /// the first call (or after `follow(nil)`). Was read by the shared
+    /// dashboard this replaced (`DashboardModel.followSelectedInstanceLogs()`,
+    /// retired in Task 16) to tell a genuine change of followed instance
+    /// apart from a no-op re-resolution to the same one — the distinction
+    /// that method's own reasoning turned on.
     public var currentlyFollowedInstanceID: TiltInstance.InstanceID? { currentInstanceID }
 }

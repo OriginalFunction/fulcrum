@@ -513,3 +513,22 @@ private func psDescription(_ pid: Int32) async -> String? {
     let argv = LogStreamer.tiltLogsArguments(streamInstance(port: 10370), 50)
     #expect(argv.allSatisfy { $0.hasPrefix("--") || $0 == "logs" || Int($0) != nil })
 }
+
+@Test func buildsTheHistoryCommandWithEveryResourceNameForANarrowScope() {
+    // A narrow scope passes ALL its resource names positionally, sorted for
+    // a deterministic argv — this is what makes the CLI's positional yield
+    // hint (see `tiltLogsHistoryArguments`'s own doc comment) apply to every
+    // one of a multi-resource pane's resources, not just one.
+    let argv = LogStreamer.tiltLogsHistoryArguments(
+        streamInstance(port: 10370), LogScope(resources: ["zeta", "alpha"])!, 500
+    )
+    #expect(argv == ["logs", "--port", "10370", "--json", "--tail", "500", "alpha", "zeta"])
+}
+
+// Step 2 of task-4-brief.md: a whole-instance scope's history request must
+// look exactly like `tiltLogsArguments`'s own — no resource name at all —
+// because there is no narrower request to make of the CLI for "everything".
+@Test func aWholeInstanceScopePassesNoResourceArgument() {
+    let argv = LogStreamer.tiltLogsHistoryArguments(streamInstance(port: 10370), .wholeInstance, 500)
+    #expect(argv == ["logs", "--port", "10370", "--json", "--tail", "500"])
+}

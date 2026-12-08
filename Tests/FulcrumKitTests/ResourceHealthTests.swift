@@ -91,3 +91,43 @@ private func resource(update: String?, runtime: String?, disabled: Bool = false)
     let healthy = Resource(uiResource: resource(update: "ok", runtime: "ok"))
     #expect(healthy.statusLabel == "healthy")
 }
+
+// MARK: - healthMap(from:) / health(forResourceNamed:in:)
+//
+// Formerly `DashboardModel.healthMap(from:)` / `DashboardModel.health(forResourceNamed:in:)`,
+// tested in `DashboardModelTests.swift`. Relocated onto `ResourceHealth`
+// itself in Task 16, when the shared dashboard that owned them was retired
+// but `LogPaneView`'s per-line health lookup (a SURVIVING file) still called
+// the second one — a pure map lookup belongs on neither a per-project nor a
+// per-window model, so these tests moved here with the functions rather than
+// being deleted alongside their old home.
+
+@Test func healthMapToleratesDuplicateResourceNames() {
+    let map = ResourceHealth.healthMap(from: [res("ai-api", health: .error), res("ai-api", health: .ok)])
+    #expect(map["ai-api"] == .ok)
+}
+
+@Test func healthForResourceNamedLooksUpAKnownResourcesHealth() {
+    let map: [String: ResourceHealth] = ["ai-api": .error, "ai-redis": .ok]
+    #expect(ResourceHealth.health(forResourceNamed: "ai-api", in: map) == .error)
+    #expect(ResourceHealth.health(forResourceNamed: "ai-redis", in: map) == .ok)
+}
+
+@Test func healthForResourceNamedIsNilForTiltLevelLines() {
+    // "" is a tilt-level message's resource, not any resource's own name —
+    // it must never resolve to a colour, even in the unrealistic case where
+    // the map itself somehow holds an entry for "". A test that merely left
+    // "" absent from the map would pass on an implementation that forgot the
+    // explicit guard entirely (plain dictionary lookup already returns nil
+    // for an absent key), so this deliberately puts "" -> .ok in the map and
+    // asserts the lookup still refuses to return it.
+    let map: [String: ResourceHealth] = ["": .ok, "ai-api": .ok]
+    #expect(ResourceHealth.health(forResourceNamed: "", in: map) == nil)
+}
+
+@Test func healthForResourceNamedIsNilForAnUnknownResource() {
+    // Evicted, renamed, or a line that arrived before the resource list did
+    // — none of those should crash or default to healthy.
+    let map: [String: ResourceHealth] = ["ai-api": .ok]
+    #expect(ResourceHealth.health(forResourceNamed: "does-not-exist", in: map) == nil)
+}

@@ -19,23 +19,101 @@ public struct LogStreamer: LogStreaming {
     /// decode, cancel — with `/bin/sh` emitting canned JSON Lines instead of
     /// needing a live `tilt up` on the developer's machine.
     public typealias ArgumentBuilder = @Sendable (TiltInstance, Int) -> [String]
+    /// Builds the one-shot `history(instance:scope:tail:)` child's argv —
+    /// see `tiltLogsHistoryArguments`. A separate typealias from
+    /// `ArgumentBuilder`, not a reuse of it, because this path takes a scope
+    /// and the streaming path never does — see that builder's own doc
+    /// comment for why.
+    public typealias HistoryArgumentBuilder = @Sendable (TiltInstance, LogScope, Int) -> [String]
+
+    /// tilt's positional resource filter over-returns rather than under- or
+    /// exactly-returning — see `tiltLogsHistoryArguments`'s doc comment for
+    /// the full measurement. **The leak is RESOURCE-DEPENDENT, not
+    /// name-count-dependent** — a follow-up sample against the developer's
+    /// real 49-resource instance, `--tail 120`, no `--follow`:
+    ///
+    /// ```
+    /// ai-api                                120 lines, 120 wanted   clean
+    /// nginx-proxy                           120 lines, 120 wanted   clean
+    /// compliance-api                        120 lines, 120 wanted   clean
+    /// tenant-service (--tail 200)           200 lines, 200 wanted   clean
+    /// tenant-service + platform-backend     200 lines, 200 wanted   clean
+    /// auth-service                          120 lines, 112 wanted   93%
+    /// (Tiltfile)                            120 lines,  86 wanted   72%
+    /// ```
+    ///
+    /// Four resources — including a genuine two-name request — came back
+    /// perfectly clean. `auth-service` leaked 8 lines (6 `ai-api`, 2
+    /// `video-thumbnail-processor`); `(Tiltfile)` leaked 34 lines across 10
+    /// other resources, a 28% contamination rate. The pattern reads as
+    /// shared build-log spans: the leaked names on both dirty samples are
+    /// resources built around the same time as the requested one, not a
+    /// fixed fraction of `--tail`. **A clean sample proves nothing about the
+    /// filter being unnecessary** — it is resource luck, not evidence the
+    /// mechanism is reliable; `(Tiltfile)` is the pane most likely to matter
+    /// when something is broken, and it is also the worst-observed case.
+    ///
+    /// `historyDiscardsLinesTiltReturnedForOtherResources`'s and
+    /// `historyForATwoResourceScopeKeepsBothAndDropsOthers`'s own mutation
+    /// step (drop the client-side filter, watch both fail) already proves
+    /// the filter is load-bearing; this data shows how bad the real-world
+    /// case gets — 28% foreign on `(Tiltfile)`, not the earlier sample's 3%.
+    ///
+    /// **1.5, chosen to cover the observed worst case with margin, not
+    /// merely to reach it.** `(Tiltfile)` yielded 86/120 = ~71.7% wanted;
+    /// covering that exactly needs `1 / 0.717 ≈ 1.4`. Sitting right at that
+    /// line leaves zero room for the fact this is a SINGLE sample — the next
+    /// `(Tiltfile)` fetch could easily land a little worse. 1.5 asks tilt to
+    /// serialize 50% more than `tail` and, on the measured worst case,
+    /// yields `180 × 0.717 ≈ 129` wanted lines against a `tail` of 120 — real
+    /// headroom, not an exact fit. This is a judgement call, not a derived
+    /// number: a smaller factor (1.25–1.4) would still usually be enough and
+    /// costs less bandwidth on every fetch, clean or not, to protect the
+    /// unlucky ones. Chose to pay that cost, because a silent partial
+    /// backfill on the pane most likely to be open during an incident is a
+    /// worse failure than a slightly larger `tilt logs` call.
+    ///
+    /// **Applies to every NARROW scope, one resource name or several** — the
+    /// two-name sample above came back clean, so leakage is NOT proportional
+    /// to how many names are hinted; it tracks the specific resource
+    /// requested instead. **Does NOT apply to a whole-instance scope.**
+    /// `LogScope.matches(_:)` is unconditionally `true` for whole-instance,
+    /// so nothing the client filter below discards — the over-request exists
+    /// to compensate for discarding, and there is none to compensate for.
+    /// `history` uses `tail` unmodified for that case.
+    private static let historyOverRequestFactor = 1.5
 
     private let binary: URL?
     private let arguments: ArgumentBuilder
+    private let historyArguments: HistoryArgumentBuilder
+    private let historyRunner: any CommandRunning
 
     /// - Parameter binary: the `tilt` executable, `nil` when it could not be
     ///   found. Optional rather than a failable init because "tilt isn't
     ///   installed" has to reach the user as a message in the log pane, and a
     ///   `LogStreamer` that could not be constructed has nowhere to say it.
+    /// - Parameter historyRunner: how `history(instance:scope:tail:)` runs
+    ///   its one-shot child. A separate seam from the streaming path's own
+    ///   `LogStreamChild` — that machinery exists to keep a long-lived
+    ///   `--follow` child's pipes drained without blocking, which a command
+    ///   that exits on its own after printing `tail` lines does not need.
+    ///   `CommandRunning` (the same seam `TiltActions` already uses for its
+    ///   own one-shot commands) is enough, and lets tests drive `history`
+    ///   with `StubCommandRunner` instead of a real `tilt`.
     public init(
         binary: URL? = TiltBinary.locate(),
-        arguments: @escaping ArgumentBuilder = LogStreamer.tiltLogsArguments
+        arguments: @escaping ArgumentBuilder = LogStreamer.tiltLogsArguments,
+        historyArguments: @escaping HistoryArgumentBuilder = LogStreamer.tiltLogsHistoryArguments,
+        historyRunner: any CommandRunning = ProcessCommandRunner()
     ) {
         self.binary = binary
         self.arguments = arguments
+        self.historyArguments = historyArguments
+        self.historyRunner = historyRunner
     }
 
-    /// The real command, verified against live tilt v0.36.3 on 2026-08-11.
+    /// The real streaming command, verified against live tilt v0.36.3 on
+    /// 2026-08-11.
     ///
     /// Two things about it are load-bearing and were established by
     /// measurement, not by reading `--help`:
@@ -44,12 +122,59 @@ public struct LogStreamer: LogStreaming {
     ///   history before it starts following — 24,128 lines / 5.7 MB in 20
     ///   seconds from one 20-hour-old instance. `--tail 50 --follow` on the
     ///   same instance gave 76 lines in 12 seconds.
-    /// - No resource name is ever passed. Positional resource filtering is
-    ///   broken in this version: asking for `server` also returned lines for
-    ///   `(Tiltfile)` and `quick`. The CLI is asked for everything and
-    ///   filtering happens client-side on `LogLine.resource`.
+    /// - No resource name is EVER passed on this path, unconditionally —
+    ///   unlike `tiltLogsHistoryArguments` below, which does pass one or more
+    ///   for a narrow scope. Both decisions trace back to the same broken
+    ///   positional filter (see that builder's doc comment for the current
+    ///   measurement); this path just has no single scope to hint at even if
+    ///   the filter were reliable — one `--follow` child feeds every open tab
+    ///   (`LogRouter` demultiplexes it), so filtering happens entirely
+    ///   client-side, on `LogLine.resource`, in `LogRouter.ingest(_:)`.
     public static let tiltLogsArguments: ArgumentBuilder = { instance, tail in
         ["logs", "--port", "\(instance.webPort)", "--json", "--tail", "\(tail)", "--follow"]
+    }
+
+    /// The one-shot history command behind `history(instance:scope:tail:)`.
+    /// Same shape as `tiltLogsArguments` but with two differences: no
+    /// `--follow` — the child is expected to exit once it has printed `tail`
+    /// lines — and, for a NARROW scope, every one of its resource names IS
+    /// passed, positionally, sorted for a deterministic argv. A whole-instance
+    /// scope passes none, exactly like `tiltLogsArguments`.
+    ///
+    /// **MEASURED, and it changes the design.** Re-measured 2026-08-17
+    /// against a real 49-resource instance on tilt v0.36.3, updating (not
+    /// contradicting) `tiltLogsArguments`'s own earlier finding that the
+    /// positional filter is broken:
+    ///
+    /// ```
+    /// tilt logs --port 10350 tenant-service --tail 200 --json
+    ///   200 lines returned
+    ///   194  'tenant-service'
+    ///     4  'platform-backend'      <-- not asked for
+    ///     2  'platform-frontend'     <-- not asked for
+    /// ```
+    ///
+    /// So a resource name is a YIELD HINT, not a filter: with it, ~97% of the
+    /// returned lines are the wanted resource; without any resource name, on
+    /// the same instance, `tenant-service` was 39 of 400 lines — under 10%.
+    /// Passing it is worth roughly a 10x yield improvement on the same
+    /// `--tail`, which is why a narrow scope's `history` call passes every
+    /// name it has even though `tiltLogsArguments` never passes one. It does
+    /// NOT remove the need for `history` to filter its result with
+    /// `LogScope.matches(_:)` afterward — see `historyOverRequestFactor` for
+    /// how `history` compensates for what it still discards.
+    ///
+    /// **Cleanliness is resource-dependent, not name-count-dependent** — see
+    /// `historyOverRequestFactor`'s own doc comment for the full follow-up
+    /// measurement (`--tail 120`, same instance): four resources including a
+    /// genuine two-name request came back perfectly clean, but `auth-service`
+    /// leaked 8/120 lines and `(Tiltfile)` leaked 34/120 — 28% foreign. A
+    /// clean sample here does not mean the filter is unnecessary; it means
+    /// that particular resource got lucky.
+    public static let tiltLogsHistoryArguments: HistoryArgumentBuilder = { instance, scope, tail in
+        var argv = ["logs", "--port", "\(instance.webPort)", "--json", "--tail", "\(tail)"]
+        argv.append(contentsOf: scope.resourceNames.sorted())
+        return argv
     }
 
     public func stream(instance: TiltInstance, tail: Int) -> AsyncThrowingStream<LogLine, any Error> {
@@ -84,6 +209,48 @@ public struct LogStreamer: LogStreaming {
             continuation.onTermination = { _ in child.stop() }
             child.start()
         }
+    }
+
+    /// The real one-shot history fetch. Runs `tiltLogsHistoryArguments`
+    /// through `historyRunner`, decodes every complete line it prints, and
+    /// discards whatever tilt handed back that `scope` did not ask for —
+    /// see that builder's doc comment for the measurement this filter exists
+    /// to correct. **Not optional** — see this method's own protocol doc
+    /// comment (`LogStreaming.history(instance:scope:tail:)`) for why
+    /// skipping it is a visible correctness bug, not a rounding error.
+    public func history(instance: TiltInstance, scope: LogScope, tail: Int) async throws -> [LogLine] {
+        guard tail > 0 else {
+            throw TiltActionError.invalidArgument(
+                "A log history fetch needs a positive tail bound, got \(tail)."
+            )
+        }
+        guard let binary else {
+            throw TiltActionError.invalidArgument(
+                "Could not find the tilt executable. Install tilt, or set FULCRUM_TILT_PATH to its full path."
+            )
+        }
+
+        // See `historyOverRequestFactor`'s doc comment for why this is not
+        // just `tail` for a narrow scope, and why a whole-instance scope
+        // (nothing for the client-side filter below to discard) skips the
+        // over-request entirely.
+        let requestedTail = scope.isWholeInstance
+            ? tail
+            : Int((Double(tail) * Self.historyOverRequestFactor).rounded(.up))
+        let output = try await historyRunner.run(binary, historyArguments(instance, scope, requestedTail))
+
+        let decoder = JSONDecoder()
+        let lines = output.split(separator: "\n", omittingEmptySubsequences: true).compactMap { raw -> LogLine? in
+            // Malformed lines are skipped, not fatal — the same policy
+            // `LogStreamChild.emit(_:)` uses for the streaming path, and for
+            // the same reason: tilt interleaves plain text with its JSON.
+            try? decoder.decode(LogLine.self, from: Data(raw.utf8))
+        }
+        // The client-side filter the doc comments above describe: tilt's own
+        // positional filter is a hint, not a guarantee. A whole-instance
+        // scope matches every line unconditionally, so this is a no-op for
+        // it — nothing was ever discarded for it in the first place.
+        return lines.filter { scope.matches($0.resource) }
     }
 }
 

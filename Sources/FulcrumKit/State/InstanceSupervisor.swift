@@ -219,6 +219,7 @@ public final class InstanceSupervisor {
                     try? await Task.sleep(for: sessionRetry.delay)
                     continue
                 }
+                store.setStartTime(first.status.tiltStartTime)
                 if let tiltfileKey = first.status.tiltfileKey,
                    let name = ProjectIdentity.displayName(forTiltfilePath: tiltfileKey) {
                     store.setResolvedTiltfile(path: tiltfileKey, projectName: name)

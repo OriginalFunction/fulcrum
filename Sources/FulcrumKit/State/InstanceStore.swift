@@ -39,6 +39,32 @@ public final class InstanceStore {
     /// them is disabled, with a tooltip explaining why, until this resolves.
     public private(set) var tiltfilePath: String?
 
+    /// The actual Tilt process start time from UISession, never discovery time.
+    public private(set) var startedAt: Date?
+
+    public func setStartTime(_ timestamp: String?) {
+        startedAt = timestamp.flatMap {
+            (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse($0))
+                ?? (try? Date.ISO8601FormatStyle().parse($0))
+        }
+    }
+
+    /// Derived once when this store rebuilds, then read by its own Dashboard card.
+    private var cachedDashboardSummary = DashboardSummary(resources: [])
+    public var dashboardSummary: DashboardSummary { cachedDashboardSummary }
+
+    /// Separate from the counts: ordinary resource updates must not invalidate
+    /// the Dashboard's ordering. Assigned only when the failing state changes.
+    public private(set) var dashboardHasFailures = false
+    public private(set) var dashboardFailedCount = 0
+
+    @ObservationIgnored var dashboardSummaryDerivationCounter: InvocationCounter?
+
+    private func deriveDashboardSummary() -> DashboardSummary {
+        dashboardSummaryDerivationCounter?.increment()
+        return DashboardSummary(resources: resources)
+    }
+
     private var byName: [String: Resource] = [:]
 
     public init(instance: TiltInstance) {
@@ -59,14 +85,15 @@ public final class InstanceStore {
 
     /// `displayName`, with a user-assigned alias taking precedence when one
     /// exists for this instance's Tiltfile path. Every alias-aware UI call
-    /// site (`SidebarItem.build`, `MenuDescriptor.build`) reads through here
-    /// for a live instance. The actual alias → fallback decision is made in
-    /// exactly one place, `InstanceAliases.displayName(forTiltfilePath:fallback:)`
-    /// — `SidebarItem.build`'s Recent-item mapping calls that same method
-    /// (with `RecentProject`'s path and resolved/fallback name instead of
-    /// this instance's) rather than re-deriving the precedence itself, so a
-    /// running project and a stopped one cannot silently disagree about how
-    /// an alias applies.
+    /// site (`WelcomeProjectList.build`, `MenuDescriptor.build`) reads
+    /// through here for a live instance. The actual alias → fallback
+    /// decision is made in exactly one place,
+    /// `InstanceAliases.displayName(forTiltfilePath:fallback:)`
+    /// — `WelcomeProjectList.build`'s Recent-item mapping calls that same
+    /// method (with `RecentProject`'s path and resolved/fallback name
+    /// instead of this instance's) rather than re-deriving the precedence
+    /// itself, so a running project and a stopped one cannot silently
+    /// disagree about how an alias applies.
     public func displayName(aliases: InstanceAliases) -> String {
         aliases.displayName(forTiltfilePath: tiltfilePath, fallback: displayName)
     }
@@ -134,5 +161,10 @@ public final class InstanceStore {
         resources = byName.values.sorted {
             $0.order == $1.order ? $0.name < $1.name : $0.order < $1.order
         }
+        let summary = deriveDashboardSummary()
+        if cachedDashboardSummary != summary { cachedDashboardSummary = summary }
+        if dashboardFailedCount != summary.failed { dashboardFailedCount = summary.failed }
+        let hasFailures = summary.failed > 0
+        if dashboardHasFailures != hasFailures { dashboardHasFailures = hasFailures }
     }
 }

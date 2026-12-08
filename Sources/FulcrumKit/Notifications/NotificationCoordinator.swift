@@ -33,8 +33,8 @@ import Foundation
 /// them about a row they are watching turn red is noise, and noise is what
 /// gets a notification channel muted for good. The bar is deliberately "the
 /// user is looking at this project right now", not "the app is running" or
-/// "a window is open somewhere" — Fulcrum is an accessory app whose dashboard
-/// spends most of its life behind an editor.
+/// "a window is open somewhere" — the dashboard spends much of its life
+/// behind whatever editor the user is actually working in.
 ///
 /// The trade-off, accepted: the notifier's baseline still advances for a
 /// suppressed transition, so that failure will not be announced later if the
@@ -112,9 +112,9 @@ public final class NotificationCoordinator {
 
     /// A click on a delivered notification. Routes through the same
     /// `focusResource` closure `MenuBarController`'s failure rows use — which
-    /// is `DashboardModel.focus(resource:onInstanceWithPort:)` plus opening
-    /// the window. There is exactly one "take me to this resource" concept in
-    /// this app; a second one has already caused a real bug here.
+    /// is `ProjectWindowRegistry.focusResource(_:in:)` plus opening the
+    /// project's window. There is exactly one "take me to this resource"
+    /// concept in this app; a second one has already caused a real bug here.
     public func handleActivation(_ target: NotificationTarget) {
         focusResource(target.resourceName, target.port)
     }

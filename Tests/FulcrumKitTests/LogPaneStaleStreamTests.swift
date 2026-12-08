@@ -82,6 +82,17 @@ private final class CleanFinishOnTerminationStub: LogStreaming, @unchecked Senda
     func fail(_ id: TiltInstance.InstanceID, error: any Error) {
         lock.withLock { continuations[id] }?.finish(throwing: error)
     }
+
+    /// This file's tests never call `history(...)` — added only to satisfy
+    /// `LogStreaming`'s hard requirement (no default implementation; see
+    /// that protocol's doc comment). Always empty, since nothing here stubs
+    /// an answer for it.
+    func history(instance: TiltInstance, scope: LogScope, tail: Int) async throws -> [LogLine] {
+        guard tail > 0 else {
+            throw TiltActionError.invalidArgument("A log history fetch needs a positive tail bound, got \(tail).")
+        }
+        return []
+    }
 }
 
 private struct StaleStubError: Error, CustomStringConvertible {

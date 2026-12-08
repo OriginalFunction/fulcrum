@@ -52,21 +52,18 @@ import Testing
     #expect(line.time == expected)
 }
 
-@Test func logLineTimestampsHaveNoFractionalSecondsUnlikeApiserverTimestamps() throws {
-    // Log timestamps: "2026-08-11T18:27:47+08:00" — no fractional seconds, a
-    // zone offset. Apiserver timestamps: "...:40.168097Z" — six fractional
-    // digits, "Z" (see Resource.swift). A parser configured for one returns
-    // nil for the other, so this proves LogLine decodes its own shape...
-    let logJSON = #"{"time":"2026-08-11T18:27:47+08:00","resource":"","level":"info","message":"x","spanID":"","progressID":"","buildEvent":"","source":"runtime"}"#
-    #expect(throws: Never.self) {
-        try JSONDecoder().decode(LogLine.self, from: Data(logJSON.utf8))
-    }
+@Test func logLineDecodesFractionalSecondTimestampsWithoutTruncating() throws {
+    // tilt's log timestamps have no fractional seconds
+    // ("2026-08-11T18:27:47+08:00"); the apiserver's have six ("...:47.168097Z").
+    // Foundation's no-fraction parser rejected the second shape up to macOS 15
+    // and silently truncates it from macOS 26, so a single parser would drop
+    // or round the line depending on the user's OS. Both shapes must decode,
+    // and the sub-second part must survive.
+    let plainJSON = #"{"time":"2026-08-11T18:27:47+08:00","resource":"","level":"info","message":"x","spanID":"","progressID":"","buildEvent":"","source":"runtime"}"#
+    let plain = try JSONDecoder().decode(LogLine.self, from: Data(plainJSON.utf8))
+    #expect(plain.time == Date(timeIntervalSince1970: 1_786_444_067))
 
-    // ...and rejects the apiserver's fractional-seconds shape rather than
-    // silently misparsing it, which is what would happen if the two were
-    // ever mixed up.
-    let apiserverStyleJSON = #"{"time":"2026-08-11T18:27:47.168097Z","resource":"","level":"info","message":"x","spanID":"","progressID":"","buildEvent":"","source":"runtime"}"#
-    #expect(throws: (any Error).self) {
-        try JSONDecoder().decode(LogLine.self, from: Data(apiserverStyleJSON.utf8))
-    }
+    let fractionalJSON = #"{"time":"2026-08-11T10:27:47.168097Z","resource":"","level":"info","message":"x","spanID":"","progressID":"","buildEvent":"","source":"runtime"}"#
+    let fractional = try JSONDecoder().decode(LogLine.self, from: Data(fractionalJSON.utf8))
+    #expect(abs(fractional.time.timeIntervalSince(plain.time) - 0.168097) < 0.000_01)
 }

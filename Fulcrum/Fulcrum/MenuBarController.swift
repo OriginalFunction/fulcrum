@@ -7,22 +7,38 @@ import Observation
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let model: AppModel
     private let statusItem: NSStatusItem
-    private let openDashboardAction: @MainActor () -> Void
-    /// Selects `port`'s instance, brings `resourceName` into view (clearing
-    /// any filter or collapsed group that would hide it), and opens the
-    /// dashboard. Backs both `.failure` rows and, once an instance's
-    /// submenu is built, its individual `.resource` rows.
+    /// Opens or focuses `resourceName`'s project window and moves its
+    /// selection to that resource (clearing any filter or collapsed group
+    /// that would hide it) — the menu's "fast path that opens or focuses a
+    /// project window ... without going through the welcome window" the
+    /// design spec calls for. Backs both `.failure` rows and, once an
+    /// instance's submenu is built, its individual `.resource` rows. Until
+    /// Task 16 this opened the shared dashboard and selected within it
+    /// (`DashboardModel.focus(resource:onInstanceWithPort:)`); it now opens
+    /// that resource's OWN project window directly
+    /// (`ProjectWindowRegistry.focusResource(_:in:)`).
     private let focusResourceAction: @MainActor (_ resourceName: String, _ port: Int) -> Void
-    /// Selects `port`'s instance (with no specific resource) and opens the
-    /// dashboard. Backs an `.instance` row when it has no groups to show as
-    /// a submenu.
+    /// Opens or focuses `port`'s project window (no specific resource) — the
+    /// same fast path as `focusResourceAction`, one level up. Backs an
+    /// `.instance` row when it has no groups to show as a submenu. Until
+    /// Task 16 this opened the shared dashboard and selected `port`'s
+    /// instance within it; it now opens that instance's project window
+    /// directly (`ProjectWindowRegistry.showWindow(for:)`).
     private let selectInstanceAction: @MainActor (_ port: Int) -> Void
     /// Presents the Tiltfile open panel and starts it. Backs `.openTiltfile`
     /// — the status menu is the always-available surface for this, since
-    /// Fulcrum's own main menu bar only exists while the dashboard window is
-    /// open. See `OpenTiltfileCommand`, which this and the app menu's ⌘O
-    /// both ultimately call.
+    /// Fulcrum's own main menu bar only exists while Fulcrum is the active
+    /// app. See `OpenTiltfileCommand`, which this and the app menu's ⌘O both
+    /// ultimately call.
     private let openTiltfileAction: @MainActor () -> Void
+    /// Shows the Dashboard (the welcome window) and brings it to the front.
+    /// The same command as Window → Dashboard. The status menu is where it
+    /// has to live as well: the main menu bar is not on screen while another
+    /// app is active, which is exactly when someone goes looking for the
+    /// list of Tiltfiles. Spliced in next to Open Tiltfile rather than as a
+    /// `MenuDescriptor.Item` for the same reason About and Check for Updates
+    /// are — it does not depend on any `AppModel` state.
+    private let showDashboardAction: @MainActor () -> Void
     /// Shows the About window. See `AboutView`/`AboutWindowController` — the
     /// status menu is this command's only home for the same reason
     /// `openTiltfileAction` lives here: the app's own main menu bar only
@@ -37,18 +53,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     init(
         model: AppModel,
-        openDashboardAction: @escaping @MainActor () -> Void,
         focusResourceAction: @escaping @MainActor (_ resourceName: String, _ port: Int) -> Void,
         selectInstanceAction: @escaping @MainActor (_ port: Int) -> Void,
         openTiltfileAction: @escaping @MainActor () -> Void,
+        showDashboardAction: @escaping @MainActor () -> Void,
         aboutAction: @escaping @MainActor () -> Void,
         checkForUpdatesAction: @escaping @MainActor () -> Void
     ) {
         self.model = model
-        self.openDashboardAction = openDashboardAction
         self.focusResourceAction = focusResourceAction
         self.selectInstanceAction = selectInstanceAction
         self.openTiltfileAction = openTiltfileAction
+        self.showDashboardAction = showDashboardAction
         self.aboutAction = aboutAction
         self.checkForUpdatesAction = checkForUpdatesAction
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -94,9 +110,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // (no health, no connection, no tilt-installed check), so there is no
     // decision here for `MenuDescriptor` to own and test; it is pure static
     // rendering, which belongs entirely in this app-target file.
+    private var menuFont: NSFont {
+        .menuFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize * model.settings.interfaceTextSize.scale)
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.font = menuFont
         menu.removeAllItems()
         for item in MenuDescriptor.build(from: model) {
+            // Immediately above Open Tiltfile, so the two ways into a
+            // project — the list, and picking a Tiltfile — sit together.
+            if case .openTiltfile = item {
+                menu.addItem(dashboardItem())
+            }
             if case .quit = item {
                 menu.addItem(.separator())
                 menu.addItem(checkForUpdatesItem())
@@ -143,6 +169,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             // onto nothing, so it renders as a plain row instead.
             if !groups.isEmpty {
                 let submenu = NSMenu()
+                submenu.font = menuFont
                 for group in groups {
                     submenu.addItem(makeItem(MenuDescriptor.groupItem(for: group), instancePort: port))
                 }
@@ -154,6 +181,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let entry = NSMenuItem(title: name ?? "Ungrouped", action: nil, keyEquivalent: "")
             entry.toolTip = groupSummaryText(summary)
             let submenu = NSMenu()
+            submenu.font = menuFont
             for resourceItem in MenuDescriptor.resourceItems(for: resources) {
                 submenu.addItem(makeItem(resourceItem, instancePort: instancePort))
             }
@@ -177,24 +205,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             }
             return entry
 
-        case .openDashboard:
-            return NSMenuItem(title: "Open Dashboard",
-                              action: #selector(openDashboard),
-                              keyEquivalent: "d").targeting(self)
-
         case let .openTiltfile(disabledReason):
-            // `action: nil` is what actually disables this — see `unbuilt`'s
-            // doc comment: `NSMenu.autoenablesItems` would silently
-            // re-enable it if only `isEnabled` were set.
+            // `action: nil` is what actually disables this:
+            // `NSMenu.autoenablesItems` recomputes enablement at display time
+            // and would re-enable it if only `isEnabled` were set.
             let entry = NSMenuItem(title: "Open Tiltfile…",
                                    action: disabledReason == nil ? #selector(openTiltfile) : nil,
                                    keyEquivalent: "").targeting(self)
             entry.toolTip = disabledReason
             return entry
-
-        case .recent:
-            return unbuilt("Recent",
-                           promise: "Projects you have run before, ready to restart. Not built yet.")
 
         case .settings:
             return NSMenuItem(title: "Settings…",
@@ -268,20 +287,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return image
     }
 
-    /// A feature whose plan has not landed yet. Shown rather than hidden so the menu's
-    /// final shape is visible from the start, but labelled so it reads as "not yet"
-    /// rather than "broken" — a permanently greyed item with no explanation is the
-    /// worst of both.
-    ///
-    /// `action: nil` is what actually disables these: `NSMenu.autoenablesItems` is on
-    /// by default and recomputes enablement at display time, so setting `isEnabled`
-    /// here would be silently overwritten.
-    private func unbuilt(_ title: String, promise: String) -> NSMenuItem {
-        let entry = NSMenuItem(title: "\(title) — coming soon", action: nil, keyEquivalent: "")
-        entry.toolTip = promise
-        return entry
-    }
-
     private func aboutItem() -> NSMenuItem {
         NSMenuItem(title: "About Fulcrum", action: #selector(showAbout), keyEquivalent: "").targeting(self)
     }
@@ -290,12 +295,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").targeting(self)
     }
 
-    @objc private func openDashboard() {
-        openDashboardAction()
+    /// No key equivalent here. ⇧⌘1 belongs to the Window menu item, which is
+    /// the binding that fires while the status menu is closed. Putting the
+    /// same equivalent on this item as well would make AppKit treat the two
+    /// as rivals for one shortcut.
+    private func dashboardItem() -> NSMenuItem {
+        NSMenuItem(title: "Dashboard", action: #selector(showDashboard), keyEquivalent: "").targeting(self)
     }
 
     @objc private func openTiltfile() {
         openTiltfileAction()
+    }
+
+    @objc private func showDashboard() {
+        showDashboardAction()
     }
 
     @objc private func showAbout() {
@@ -316,36 +329,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         selectInstanceAction(port)
     }
 
-    /// `NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)` looks
-    /// like the standard way to open a SwiftUI `Settings` scene, and it even returns
-    /// `true` — some responder in the chain claims the selector — but in an
-    /// `LSUIElement` accessory app built with `@NSApplicationDelegateAdaptor` no window
-    /// ever appears. This was reproduced directly (not just suspected): same null
-    /// result with `LSUIElement` false, with activate-then-send and send-then-activate,
-    /// with the send deferred a run-loop turn, and after forcing `.regular` activation
-    /// policy. Do not "simplify" this back to `sendAction` — it silently no-ops.
-    ///
-    /// The menu item SwiftUI actually installs for a `Settings` scene carries the
-    /// action `menuAction:`, not `showSettingsWindow:`, so the reliable way to trigger
-    /// it is to find that item in the app menu and invoke it directly.
-    ///
-    /// Matching by action is tried first because it is the only locale- and
-    /// version-independent signal: pre-Sonoma macOS titles this item "Preferences…",
-    /// and a localized build translates it. The title match is a fallback for the
-    /// case where SwiftUI changes the selector out from under us. If both miss, this
-    /// does nothing rather than crashing — a dead menu item beats a dead app.
+    /// See `SettingsWindowOpener`, which this and the welcome window's
+    /// Settings button both call, for why this cannot be `NSApp.sendAction(Selector(("showSettingsWindow:")), …)` —
+    /// that returns `true` and silently opens nothing, reproduced with
+    /// `LSUIElement` false and after forcing `.regular` activation policy.
+    /// Do not "simplify" this back to `sendAction`.
     @objc private func openSettings() {
-        NSApp.activate(ignoringOtherApps: true)
-        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
-
-        let settingsAction = Selector(("menuAction:"))
-        let index = appMenu.items.firstIndex { $0.action == settingsAction }
-            ?? appMenu.items.firstIndex { item in
-                item.title.hasPrefix("Settings") || item.title.hasPrefix("Preferences")
-            }
-
-        guard let index else { return }
-        appMenu.performActionForItem(at: index)
+        SettingsWindowOpener.open()
     }
 }
 

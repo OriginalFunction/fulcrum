@@ -13,6 +13,7 @@ import FulcrumKit
 /// (nothing in `LogPaneView` ties this view's presence to scroll position);
 /// closes only via the explicit button here or Escape.
 struct JSONDetailPane: View {
+    @Environment(\.logTextSize) private var textSize
     let block: JSONBlock
     let onClose: () -> Void
 
@@ -25,7 +26,7 @@ struct JSONDetailPane: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.system(.caption, design: .monospaced))
+            .font(textSize.font)
         }
         .frame(width: 320)
         .frame(maxHeight: .infinity)
@@ -40,13 +41,13 @@ struct JSONDetailPane: View {
     private var header: some View {
         HStack {
             Text(block.label ?? "JSON")
-                .font(.caption.weight(.semibold))
+                .font(textSize.captionFont.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
             Spacer()
             Button("Copy JSON") { Clipboard.copy(block.raw) }
                 .buttonStyle(.plain)
-                .font(.caption2)
+                .font(textSize.smallFont)
                 .foregroundStyle(Theme.textSecondary)
             Button {
                 onClose()

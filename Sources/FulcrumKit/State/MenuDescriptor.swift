@@ -20,13 +20,14 @@ public enum MenuDescriptor {
         ///
         /// `groups` carries this instance's resources pre-grouped, tilt's own
         /// order preserved within each, and ALL of them — disabled included.
-        /// That makes it equal to `DashboardModel.visibleGroups` for the same
-        /// instance with nothing typed in the search box and *Show disabled*
-        /// on, i.e. the dashboard showing everything it has. See
-        /// `instanceGroups(for:)` for why the menu does not track the
-        /// dashboard's filter instead. Empty for an instance with no resources
-        /// yet (still connecting, or a `list()` that keeps failing): the
-        /// renderer must treat that as "no submenu", not an empty one.
+        /// That makes it equal to `ProjectModel.visibleGroups` for the same
+        /// instance's project window with nothing typed in the search box and
+        /// *Show disabled* on, i.e. that window showing everything it has.
+        /// See `instanceGroups(for:)` for why the menu does not track a
+        /// project window's own filter instead. Empty for an instance with no
+        /// resources yet (still connecting, or a `list()` that keeps
+        /// failing): the renderer must treat that as "no submenu", not an
+        /// empty one.
         case instance(name: String, port: Int, summary: String, health: ResourceHealth?, groups: [ResourceGroup])
         /// One group's row inside an instance's submenu. `resources` is the
         /// group's full, uncapped list — `resourceItems(for:)` is what applies
@@ -35,7 +36,6 @@ public enum MenuDescriptor {
         case group(name: String?, summary: ResourceSummary, resources: [Resource])
         /// One resource's row inside a group's submenu.
         case resource(name: String, health: ResourceHealth)
-        case openDashboard
         /// Opens a file picker for a Tiltfile and starts it as a new tilt
         /// instance. Placed with the other app-level commands — see
         /// `MenuBarController` for why the status menu, not a File menu, is
@@ -43,13 +43,12 @@ public enum MenuDescriptor {
         ///
         /// `disabledReason` is non-nil when this command cannot possibly
         /// succeed — tilt itself was not found, so there is no binary to
-        /// launch a Tiltfile with. The row must still appear (see
-        /// `MenuBarController.unbuilt` for why hiding beats nothing), just
-        /// disabled with a tooltip explaining why, never left clickable onto
+        /// launch a Tiltfile with. The row must still appear so the command
+        /// stays discoverable, disabled with a tooltip explaining why,
+        /// never left clickable onto
         /// a failure the user only discovers after clicking. `nil` means the
         /// command works normally.
         case openTiltfile(disabledReason: String?)
-        case recent
         case settings
         case quit
     }
@@ -103,9 +102,8 @@ public enum MenuDescriptor {
         }
 
         items.append(contentsOf: [
-            .separator, .openDashboard,
+            .separator,
             .openTiltfile(disabledReason: model.tiltInstalled ? nil : tiltNotInstalledReason),
-            .recent,
             .separator, .settings, .quit
         ])
         return items
@@ -132,31 +130,32 @@ public enum MenuDescriptor {
     /// The settled answer to "does the menu follow *Show disabled*?" is NO —
     /// the menu always reports the instance's true totals. It was built from a
     /// plain `ResourceFilter()` (which hides disabled resources), on the theory
-    /// that matching the dashboard's default view kept the surfaces honest.
-    /// It did the opposite: with *Show disabled* on, the status strip and the
-    /// group headers counted 5 resources with 2 disabled while this menu
-    /// counted 3 with 0 — three surfaces, two answers — and the `⊘` term
+    /// that matching the shared dashboard this replaced (`DashboardModel`,
+    /// retired in Task 16) kept the surfaces honest. It did the opposite: with
+    /// *Show disabled* on, that dashboard's status strip and its group
+    /// headers counted 5 resources with 2 disabled while this menu counted 3
+    /// with 0 — three surfaces, two answers — and the `⊘` term
     /// `MenuBarController.groupSummaryText` renders for `summary.disabled` was
     /// dead code that could never fire.
     ///
     /// Following the filter instead was the other option and is worse:
-    /// - The filter is per-window state on `DashboardModel`, not a setting.
+    /// - The filter is per-window state on `ProjectModel`, not a setting.
     ///   The menu would change its numbers because of something the user did
     ///   in a window that may not even be open, with nothing in the menu to
     ///   explain it. The menu has no filter bar to say "3 of 5 shown".
-    /// - It is not achievable in general anyway. The search query filters the
-    ///   dashboard too, and a status menu cannot mirror a text box.
+    /// - It is not achievable in general anyway. The search query filters a
+    ///   project window too, and a status menu cannot mirror a text box.
     ///
-    /// So the menu describes the instance and the dashboard describes its own
-    /// view of it, and `summary.disabled` (`⊘N`) is exactly the term that
-    /// reconciles them: menu total − ⊘N is what the dashboard shows with
-    /// *Show disabled* off. Nothing is hidden and nothing is miscounted —
+    /// So the menu describes the instance and each project window describes
+    /// its own view of it, and `summary.disabled` (`⊘N`) is exactly the term
+    /// that reconciles them: menu total − ⊘N is what a project window shows
+    /// with *Show disabled* off. Nothing is hidden and nothing is miscounted —
     /// `ResourceSummary` keeps `disabled` out of `healthy`, so counting
     /// disabled resources here cannot restore the "a disabled resource is
     /// green and healthy" lie that field exists to prevent. It also makes
     /// disabled resources reachable from the menu at all: clicking one calls
-    /// `DashboardModel.focus(resource:onInstanceWithPort:)`, which turns
-    /// *Show disabled* on for exactly that reason.
+    /// `ProjectWindowRegistry.focusResource(_:in:)`, which turns *Show
+    /// disabled* on for exactly that reason.
     @MainActor
     private static func instanceGroups(for store: InstanceStore) -> [ResourceGroup] {
         ResourceGroup.group(store.resources)
@@ -172,11 +171,18 @@ public enum MenuDescriptor {
     /// The leaf rows for one group's submenu: `.resource` items in tilt's own
     /// order, capped at `groupItemLimit` with a trailing disabled overflow
     /// row rather than truncating silently.
+    ///
+    /// The overflow row's wording named "the dashboard" until Task 16
+    /// retired it — updated so the pathological case this guards (hundreds
+    /// of resources in one group, never observed against a real project;
+    /// see `groupItemLimit`'s own doc comment) points at what can actually
+    /// be clicked now: the instance row this group's submenu hangs off of,
+    /// which opens or focuses that project's own window.
     public static func resourceItems(for resources: [Resource]) -> [Item] {
         var items = resources.prefix(groupItemLimit).map { Item.resource(name: $0.name, health: $0.health) }
         let overflow = resources.count - groupItemLimit
         if overflow > 0 {
-            items.append(.status("…and \(overflow) more — open the dashboard"))
+            items.append(.status("…and \(overflow) more — open the project window to see the rest"))
         }
         return items
     }

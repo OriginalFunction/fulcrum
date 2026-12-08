@@ -28,6 +28,40 @@ struct FulcrumApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
             }
+            CommandGroup(after: .toolbar) {
+                Button("Bigger Text") { delegate.settings.logTextSize = delegate.settings.logTextSize.larger }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(delegate.settings.logTextSize == .extraLarge)
+                // An unshifted equals key is the conventional zoom-in alias.
+                Button("Bigger Text") { delegate.settings.logTextSize = delegate.settings.logTextSize.larger }
+                    .keyboardShortcut("=", modifiers: .command)
+                    .disabled(delegate.settings.logTextSize == .extraLarge)
+                    .hidden()
+                Button("Smaller Text") { delegate.settings.logTextSize = delegate.settings.logTextSize.smaller }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(delegate.settings.logTextSize == .small)
+                Button("Actual Size") { delegate.settings.logTextSize = .small }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(delegate.settings.logTextSize == .small)
+            }
+            // The Window menu already exists (Minimize, Zoom, and the open
+            // project windows). Nothing else in it reopens the Dashboard,
+            // so while any project window is open there was no way back to
+            // the list. ⇧⌘1 shows it and brings it forward; a second press
+            // focuses the same window rather than opening another, because
+            // `WelcomeWindowController.show()` is open-or-focus.
+            // `before: .windowArrangement` does not land above Minimize:
+            // SwiftUI still emits Minimize, Zoom, and Bring All to Front
+            // first, and this item follows that group, immediately above
+            // the window list. The same command lives in the status menu
+            // — the main menu bar is gone while Fulcrum is not the active
+            // app.
+            CommandGroup(before: .windowArrangement) {
+                Button("Dashboard") {
+                    delegate.showDashboard()
+                }
+                .keyboardShortcut("1", modifiers: [.command, .shift])
+            }
         }
     }
 }
@@ -37,7 +71,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let settings = SettingsStore()
     private lazy var model = AppModel(settings: settings)
     let recents = RecentsStore(storage: RecentsStore.defaultStorage())
-    private(set) lazy var dashboard = DashboardModel(appModel: model, recents: recents)
+    /// The stable, per-Tiltfile project list `ProjectWindowRegistry` keys
+    /// windows on — see `ProjectStore`'s own doc comment for why this is a
+    /// level above `AppModel.stores`. Synced from `model.stores` in
+    /// `reconcile(with:)`, right after `model.sync(with:)` itself.
+    private let projectStore = ProjectStore()
+    /// One `NSWindow` per open project. Created lazily so `settings` (read
+    /// at construction, for `logScrollback`) has already been assigned.
+    /// `onLastWindowClosed` is wired below, after `welcomeWindow` exists, in
+    /// `applicationDidFinishLaunching` — see that wiring for why it isn't
+    /// done here in the initializer instead.
+    private(set) lazy var projectWindows = ProjectWindowRegistry(
+        store: projectStore,
+        settings: settings,
+        actionCoordinator: actionCoordinator,
+        instanceActionCoordinator: instanceActionCoordinator,
+        tiltLauncher: tiltLauncher
+    )
+    /// The Dashboard — today's welcome window. Shown at launch when no
+    /// project window was saved (`DashboardVisibility.atLaunch`), again when
+    /// the last project window closes, and whenever the user asks (Window →
+    /// Dashboard, or the status menu). Opening a project does not close it.
+    /// Reads `recents`/`projectStore`/`model.aliases` through `WelcomeModel`
+    /// rather than duplicating any of their state. `onOpenProject` is
+    /// `openProjectWindow(tiltfilePath:displayName:)`, below — the same
+    /// remember-then-show path `restoreProjectWindows()` uses, so a row
+    /// click and a restored window open identically.
+    private(set) lazy var welcomeWindow = WelcomeWindowController(
+        model: WelcomeModel(recents: recents, projectStore: projectStore, appModel: model),
+        settings: settings,
+        tiltLauncher: tiltLauncher,
+        onOpenProject: { [weak self] tiltfilePath, displayName in
+            self?.openProjectWindow(tiltfilePath: tiltfilePath, displayName: displayName)
+        },
+        focusResourceAction: { [weak self] resourceName, port in
+            self?.focusResource(named: resourceName, onInstanceWithPort: port)
+        }
+    )
     /// Located once and shared by both coordinators below — `TiltBinary.locate()`
     /// walks `PATH` and a handful of fallback locations, and there is no reason
     /// to repeat that work (or log "tilt binary not found" twice) for two
@@ -49,13 +119,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// rather than the app crashing or silently no-oping on click.
     private(set) lazy var actionCoordinator = ResourceActionCoordinator(actions: tiltActions)
     /// Instance-level actions (reload Tiltfile, enable/disable all, Tilt
-    /// Down) for the dashboard's toolbar and the sidebar's context menu.
+    /// Down) for each project window's inspector (`InspectorView`'s
+    /// `ProjectInspector`).
     private(set) lazy var instanceActionCoordinator = InstanceActionCoordinator(actions: tiltActions)
     /// Starts a new `tilt up`. One instance shared by the status menu's Open
-    /// Tiltfile command, the app menu's ⌘O, and the sidebar's "Start" on a
-    /// Recent row (`SidebarView`, via `DashboardWindowController` /
-    /// `DashboardWindow`) — there is exactly one launch path, not one per
-    /// call site.
+    /// Tiltfile command, the app menu's ⌘O, and the welcome window's "Start"
+    /// on a Recent row — there is exactly one launch path, not one per call
+    /// site.
     private let tiltLauncher = TiltLauncher()
     /// The `UserNotifications` half of the notification feature — see
     /// `NotificationPresenter`. Held here for the app's whole lifetime
@@ -74,23 +144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.focusResource(named: resourceName, onInstanceWithPort: port)
         }
     )
-    /// Owns `NSApp.setActivationPolicy` for the whole app. Both window
-    /// controllers report their opens and closes into it rather than flipping
-    /// the policy themselves, so neither can drop the Dock icon out from under
-    /// the other — and neither has to guess whether a window that is currently
-    /// closing still counts. See `WindowPresence`.
-    private let activationPolicy = ActivationPolicyController()
-    private(set) lazy var dashboardWindow = DashboardWindowController(
-        dashboard: dashboard,
-        settings: settings,
-        actionCoordinator: actionCoordinator,
-        instanceActionCoordinator: instanceActionCoordinator,
-        tiltLauncher: tiltLauncher,
-        activationPolicy: activationPolicy
-    )
     /// The About window — see `AboutView`/`AboutWindowController`. Created
-    /// lazily on first "About Fulcrum" click, same as `dashboardWindow`.
-    private lazy var aboutWindow = AboutWindowController(activationPolicy: activationPolicy)
+    /// lazily on first "About Fulcrum" click, same as every other window
+    /// this delegate owns.
+    private lazy var aboutWindow = AboutWindowController()
     private var menuBar: MenuBarController?
     private var discovery: Discovery?
     private var supervisors: [TiltInstance.InstanceID: InstanceSupervisor] = [:]
@@ -115,18 +172,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menuBar = MenuBarController(
             model: model,
-            openDashboardAction: { [weak self] in
-                self?.dashboardWindow.show()
-            },
             focusResourceAction: { [weak self] resourceName, port in
                 self?.focusResource(named: resourceName, onInstanceWithPort: port)
             },
             selectInstanceAction: { [weak self] port in
-                self?.dashboard.selectedSidebarID = "port-\(port)"
-                self?.dashboardWindow.show()
+                guard let self, let project = self.project(forPort: port) else { return }
+                self.projectWindows.showWindow(for: project)
             },
             openTiltfileAction: { [weak self] in
                 self?.openTiltfilePanelAndLaunch()
+            },
+            showDashboardAction: { [weak self] in
+                self?.showDashboard()
             },
             aboutAction: { [weak self] in
                 self?.aboutWindow.show()
@@ -137,27 +194,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSWorkspace.shared.open(AboutView.downloadPageURL)
             }
         )
+        // The welcome window returns once the last open project window
+        // closes — see `ProjectWindowRegistry.onLastWindowClosed`'s doc
+        // comment. Wired here, rather than where `projectWindows` is
+        // constructed, because the closure captures `self` weakly and only
+        // needs to exist by the time a window can actually close.
+        projectWindows.onLastWindowClosed = { [weak self] in
+            self?.showDashboard()
+        }
         startDiscovery()
+        restoreProjectWindows()
     }
 
-    /// The app's one and only "take me to this resource" route: select the
-    /// instance, clear anything hiding the row, point the log pane at it, and
-    /// bring the dashboard forward. Both the status menu's failure rows and a
-    /// clicked notification come through here, rather than each assembling
-    /// its own version — a second selection concept has already caused a real
-    /// bug on this project.
+    /// Reopens whatever project windows were open at last quit — and only
+    /// those; a project merely running-but-never-opened must not gain a
+    /// window just because it happens to be live (three instances up would
+    /// otherwise throw three windows at the user on every launch). Each
+    /// reopens in whatever state its project is actually in now: still
+    /// running, restarted, or gone — `ProjectModel`/`ProjectWindowController`
+    /// all tolerate a detached project already.
+    ///
+    /// Runs independently of `startDiscovery()` above rather than waiting on
+    /// it: `ProjectWindowController` follows a project's log stream itself,
+    /// reactively, once `projectStore` resolves an attachment for it
+    /// (`observeAttachment()`), so restore does not need discovery to have
+    /// produced anything yet.
+    ///
+    /// When restore finds nothing recorded (first launch, or every project
+    /// window was closed before the last quit), the Dashboard is shown
+    /// instead — never both, and never neither: a launch either lands the
+    /// user back where they left off, or gives them the list to choose from.
+    /// Which of those two is `DashboardVisibility.atLaunch`, so the rule
+    /// lives where a test can reach it.
+    private func restoreProjectWindows() {
+        let recordedPaths = OpenProjectsRecord.load(from: .standard)
+        switch DashboardVisibility.atLaunch(recordedOpenPaths: recordedPaths) {
+        case .show:
+            showDashboard()
+        case .leaveClosed:
+            for path in recordedPaths {
+                let displayName = recents.projects.first(where: { $0.tiltfilePath == path })?.displayName
+                    ?? ProjectIdentity.displayName(forTiltfilePath: path)
+                    ?? path
+                openProjectWindow(tiltfilePath: path, displayName: displayName)
+            }
+        }
+    }
+
+    /// Shows the Dashboard and brings it to the front, creating it the first
+    /// time. The Window menu, the status menu, launch (when nothing was
+    /// restored), and the last project window closing all come through here,
+    /// so "show the list" has one implementation. Already-open is
+    /// `WelcomeWindowController.show()`'s own job: it orders the existing
+    /// window front rather than making a second one.
+    func showDashboard() {
+        welcomeWindow.show()
+    }
+
+    /// Opens (or focuses) `tiltfilePath`'s project window, creating a
+    /// `Project` for it first if `projectStore` doesn't already have one.
+    ///
+    /// The one place a Tiltfile path becomes an open project window —
+    /// `restoreProjectWindows()`'s loop above and a welcome-window row click
+    /// (`welcomeWindow`'s `onOpenProject`) both call this rather than each
+    /// re-deriving "remember, look up, show" on its own, so restore and a
+    /// manual open behave identically.
+    ///
+    /// Does not close the Dashboard. It used to, on the theory that the
+    /// welcome window was only a launcher and should get out of the way.
+    /// It is now a window the developer keeps around, like Activity Monitor:
+    /// choosing a project opens or focuses that project and leaves the
+    /// Dashboard where it was, including still closed when this call is
+    /// restore and launch deliberately did not show it.
+    ///
+    /// `projectStore.remember(tiltfilePath:displayName:)` is a no-op if the
+    /// path is already known (e.g. a fast-starting instance's `sync` beat
+    /// this call), so it never overwrites a live, freshly-resolved name with
+    /// a possibly-stale one — see that method's own doc comment.
+    private func openProjectWindow(tiltfilePath: String, displayName: String) {
+        projectStore.remember(tiltfilePath: tiltfilePath, displayName: displayName)
+        guard let project = projectStore.projects.first(where: { $0.id == tiltfilePath }) else { return }
+        projectWindows.showWindow(for: project)
+    }
+
+    /// The app's one and only "take me to this resource" route: open (or
+    /// focus) that resource's own project window with its selection moved to
+    /// it — see `ProjectWindowRegistry.focusResource(_:in:)` for the
+    /// filter-clearing/group-expanding/reveal-if-disabled work that entails.
+    /// Both the status menu's failure rows and a clicked notification come
+    /// through here, rather than each assembling its own version — a second
+    /// selection concept has already caused a real bug on this project.
+    ///
+    /// Until Task 16 this selected within the single shared dashboard and
+    /// brought IT forward (`DashboardModel.focus(resource:onInstanceWithPort:)`
+    /// plus `DashboardWindowController.show()`); there is no longer one
+    /// window every resource shares, so this opens the resource's OWN
+    /// project window instead.
     private func focusResource(named resourceName: String, onInstanceWithPort port: Int) {
-        dashboard.focus(resource: resourceName, onInstanceWithPort: port)
-        dashboardWindow.show()
+        guard let project = project(forPort: port) else { return }
+        projectWindows.focusResource(resourceName, in: project)
+    }
+
+    /// The project attached to `port`, if any — the app's one "given a
+    /// running instance's port, which project does that mean" lookup. Both
+    /// `focusResource(named:onInstanceWithPort:)` and
+    /// `isViewingInstance(_:)` need this; keeping it in one place is what
+    /// stops the two from ever disagreeing about which project a port names.
+    /// `nil` when the store's Tiltfile path hasn't resolved yet
+    /// (`projectStore.sync(with:)` skips it — see that method's own doc
+    /// comment) or, in principle, if `projectStore` and `model.stores` were
+    /// ever a reconcile tick apart — neither caller has anything useful to
+    /// do in that case beyond declining silently, the same tolerance
+    /// `ProjectWindowController.refreshLogStream()` already has for a
+    /// momentarily stale store.
+    private func project(forPort port: Int) -> Project? {
+        guard let path = model.stores.first(where: { $0.instance.webPort == port })?.tiltfilePath else { return nil }
+        return projectStore.projects.first(where: { $0.id == path })
     }
 
     /// Whether the user is, right now, looking at the project running on
-    /// `port` — the dashboard frontmost in an active app, showing that
-    /// instance. `NotificationCoordinator` suppresses notifications for it;
-    /// see its doc comment for why the bar is this high and not merely "a
-    /// window is open somewhere".
+    /// `port` — its project window frontmost in an active app.
+    /// `NotificationCoordinator` suppresses notifications for it; see its
+    /// doc comment for why the bar is this high and not merely "a window is
+    /// open somewhere". Until Task 16 this asked the single shared
+    /// dashboard (`DashboardWindowController.isFrontmost` plus
+    /// `dashboard.selectedInstance`); the per-project replacement is
+    /// `ProjectWindowRegistry.isFrontmost(_:)`, asked about whichever
+    /// project (if any) is actually attached to `port` right now.
     private func isViewingInstance(_ port: Int) -> Bool {
-        dashboardWindow.isFrontmost && dashboard.selectedInstance?.webPort == port
+        guard let project = project(forPort: port) else { return false }
+        return projectWindows.isFrontmost(project.id)
     }
 
     /// Re-reads the notification permission whenever Fulcrum comes forward.
@@ -177,19 +343,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await OpenTiltfileCommand.launch(tiltfilePath: url.path, using: tiltLauncher) }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Freeze restore state before accepting Quit: AppKit's subsequent
+        // windowWillClose callbacks are termination cleanup, not user closes.
+        projectWindows.beginTermination()
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         discoveryTask?.cancel()
         supervisors.values.forEach { $0.stop() }
-        // The log pane's `tilt logs --follow` child is not a supervisor and
-        // outlives the dashboard window closing (it survives that too, until
-        // `DashboardWindowController.windowWillClose` stops it) — quitting
-        // must stop it explicitly or it leaks past the app's own exit.
-        dashboard.logPane.follow(nil)
+        // Quitting need not close every window, so save layouts and stop
+        // streams for any still open. The restore set was already frozen
+        // in applicationShouldTerminate, before any termination closes.
+        projectWindows.prepareForTermination()
     }
 
     /// Locates `tilt` and builds the real, process-shelling `TiltActions`, or
     /// returns nil when no install was found. Logged rather than surfaced as
-    /// a UI error at launch — the dashboard row controls are where a user
+    /// a UI error at launch — the inspector's row controls are where a user
     /// actually notices and needs to act on this, via
     /// `ResourceActionCoordinator.isAvailable`.
     private func makeTiltActions() -> TiltActions? {
@@ -238,13 +410,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         instances.forEach(recents.remember)
 
         model.sync(with: instances)
-        // `model.sync(with:)` just resolved `dashboard.selectedInstance` fresh
-        // against the new instance set — if the log pane's followed instance
-        // was the one that just disappeared (or the whole project stopped),
-        // this re-points it (or stops it) immediately, rather than leaving a
-        // `tilt logs --follow` child running for a project that's gone until
-        // the dashboard window's view next happens to re-render.
-        dashboard.followSelectedInstanceLogs()
+        // Keeps the per-project list (and, through it, every open
+        // `ProjectWindowController`'s `observeAttachment()`) in step with
+        // the same reconcile tick `model.sync(with:)` just ran — see
+        // `ProjectStore.sync`'s own doc comment for the "stale store for one
+        // poll cycle" race this self-heals on the NEXT such call. Each open
+        // `ProjectWindowController` reacts to this on its own, reactively,
+        // via `observeAttachment()` — unlike the single shared dashboard
+        // this replaced, nothing here needs to re-point a log stream by
+        // hand: there is no longer one `dashboard.logPane` for this method
+        // to keep in step, only N project windows each already watching
+        // their own attachment.
+        projectStore.sync(with: model.stores)
 
         let liveIDs = Set(instances.map(\.id))
         for (id, supervisor) in supervisors where !liveIDs.contains(id) {
@@ -270,7 +447,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 },
                 onResolved: { [weak self] path, name in
-                    self?.recents.updateResolvedName(name, tiltfilePath: path, forPort: port)
+                    guard let self else { return }
+                    recents.updateResolvedName(name, tiltfilePath: path, forPort: port)
+                    // `reconcile(with:)`'s own `projectStore.sync(with:)` call
+                    // runs once per discovery tick, at a moment when a freshly
+                    // discovered instance's `InstanceStore.tiltfilePath` has
+                    // not resolved yet (that happens asynchronously, on this
+                    // supervisor's own polling loop, well after `reconcile`
+                    // returns) — and discovery does not tick again just
+                    // because a resolution happened. Without this, an already
+                    // stable, long-running instance's project would never get
+                    // attached at all: `sync` skips any store whose path is
+                    // still nil, and nothing would ever call it again for
+                    // this store. `store.setResolvedTiltfile(...)` (which
+                    // sets the path this reads) already ran before this
+                    // callback fires — see `InstanceSupervisor.runOnce()`.
+                    projectStore.sync(with: model.stores)
                 }
             )
             supervisors[store.instance.id] = supervisor

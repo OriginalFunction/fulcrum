@@ -112,3 +112,50 @@ private func freshDefaults() -> UserDefaults {
                 "\(choice.title) promises full responsiveness when and only when it can keep it")
     }
 }
+
+@Test @MainActor func logTextSizeDefaultsPersistsAndRejectsUnknownValues() {
+    let defaults = freshDefaults()
+    #expect(SettingsStore(defaults: defaults).logTextSize == .small)
+    for size in LogTextSize.allCases {
+        let settings = SettingsStore(defaults: defaults)
+        settings.logTextSize = size
+        #expect(defaults.string(forKey: "logTextSize") == size.rawValue)
+        #expect(SettingsStore(defaults: defaults).logTextSize == size)
+    }
+    defaults.set("future", forKey: "logTextSize")
+    #expect(SettingsStore(defaults: defaults).logTextSize == .small)
+}
+
+@Test func logTextZoomStepsAndClamps() {
+    let sizes = LogTextSize.allCases
+    #expect(sizes.map(\.pointSize) == [10, 12, 14, 16])
+    for (index, size) in sizes.enumerated() {
+        #expect(size.smaller == sizes[max(0, index - 1)])
+        #expect(size.larger == sizes[min(sizes.count - 1, index + 1)])
+    }
+}
+
+@Test @MainActor func interfaceTextSizeDefaultsPersistsAndRejectsUnknownValues() {
+    let defaults = freshDefaults()
+    #expect(SettingsStore(defaults: defaults).interfaceTextSize == .standard)
+    for size in InterfaceTextSize.allCases {
+        let settings = SettingsStore(defaults: defaults)
+        settings.interfaceTextSize = size
+        #expect(defaults.string(forKey: "interfaceTextSize") == size.rawValue)
+        let reloaded = SettingsStore(defaults: defaults)
+        #expect(reloaded.interfaceTextSize == size)
+        #expect(reloaded.logTextSize == .small)
+    }
+    defaults.set("future", forKey: "interfaceTextSize")
+    #expect(SettingsStore(defaults: defaults).interfaceTextSize == .standard)
+}
+
+@Test @MainActor func logZoomLeavesInterfaceSizeAlone() {
+    let settings = SettingsStore(defaults: freshDefaults())
+    settings.interfaceTextSize = .extraLarge
+    for _ in 0..<6 { settings.logTextSize = settings.logTextSize.larger }
+    #expect(settings.interfaceTextSize == .extraLarge)
+    settings.logTextSize = .small
+    #expect(settings.interfaceTextSize == .extraLarge)
+    #expect(InterfaceTextSize.allCases.map(\.scale) == [1, 1.2, 1.4])
+}

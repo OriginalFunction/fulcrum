@@ -6,6 +6,7 @@ import Foundation
 public struct UISession: Codable, Sendable {
     public struct Status: Codable, Sendable {
         public var tiltfileKey: String?
+        public var tiltStartTime: String?
     }
     public var status: Status
 }

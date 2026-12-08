@@ -25,9 +25,9 @@ public final class AppModel {
 
     /// User-assigned project nicknames, keyed by Tiltfile path. The single
     /// place they live — `InstanceStore.displayName(aliases:)` and
-    /// `SidebarItem.build`'s Recent-item mapping both read this rather than
-    /// each holding their own copy, so a rename is visible everywhere at
-    /// once. Persists on every mutation via `InstanceAliases.save(to:)`, the
+    /// `WelcomeProjectList.build`'s Recent-item mapping both read this
+    /// rather than each holding their own copy, so a rename is visible
+    /// everywhere at once. Persists on every mutation via `InstanceAliases.save(to:)`, the
     /// same `didSet`-triggered-write pattern `SettingsStore` uses for its
     /// own properties.
     public var aliases: InstanceAliases {

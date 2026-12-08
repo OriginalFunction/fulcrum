@@ -4,11 +4,13 @@ import Observation
 /// Whether each known Tiltfile is still on disk — answered from memory, never
 /// by touching the filesystem on the caller's thread.
 ///
-/// WHY THIS EXISTS. `SidebarItem.build` used to call
-/// `FileManager.default.fileExists` for every entry, inline, on the main
-/// actor. `DashboardModel.sections` re-derives that build on every read, and
-/// a SwiftUI body reads it many times per render — so the cost was a blocking
-/// `stat` syscall per project per render, forever. A single Recent entry
+/// WHY THIS EXISTS. `SidebarItem.build` (the shared dashboard's row builder,
+/// retired in Task 16) used to call `FileManager.default.fileExists` for
+/// every entry, inline, on the main actor — the same call
+/// `WelcomeProjectList.build` (its successor) would make today without this
+/// cache. Its caller re-derives that build on every read, and a SwiftUI body
+/// reads it many times per render — so the cost was a blocking `stat`
+/// syscall per project per render, forever. A single Recent entry
 /// pointing at a stalled network mount (an unreachable SMB or SSHFS share
 /// takes its timeout, not microseconds) would hang the entire UI, not just
 /// that row. That was survivable while the result only decided whether a

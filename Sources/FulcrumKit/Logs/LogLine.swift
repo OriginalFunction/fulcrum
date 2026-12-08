@@ -58,19 +58,26 @@ extension LogLine: Decodable {
     /// zone, not UTC. This is a DIFFERENT shape from the apiserver's
     /// timestamps (`...:40.168097Z`, six fractional digits, always `Z`; see
     /// `Resource.timestampParser`). A parser configured for one returns nil
-    /// on the other, so this format needs its own `static let` rather than
-    /// reusing `Resource`'s.
+    /// on the other on older macOS, so this format needs its own `static let`
+    /// rather than reusing `Resource`'s.
     ///
     /// `ISO8601FormatStyle` rather than `ISO8601DateFormatter` because it is
     /// a value type and genuinely `Sendable`, so this needs no concurrency
     /// escape hatch to live as a `static let`.
     private static let timestampParser = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
 
+    /// Fallback for a timestamp that does carry fractional seconds. Up to
+    /// macOS 15 the parser above rejects that shape outright; from macOS 26 it
+    /// accepts it. Trying both makes the result the same on every supported
+    /// OS instead of dropping the line on older ones.
+    private static let fractionalTimestampParser = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
         let timeText = try container.decode(String.self, forKey: .time)
-        guard let time = try? Self.timestampParser.parse(timeText) else {
+        guard let time = (try? Self.timestampParser.parse(timeText))
+            ?? (try? Self.fractionalTimestampParser.parse(timeText)) else {
             throw DecodingError.dataCorruptedError(
                 forKey: .time, in: container,
                 debugDescription: "Unrecognised log timestamp format: \(timeText)"

@@ -51,6 +51,19 @@ public enum TiltfileLinkState: Sendable, Hashable {
         return "The Tiltfile at \(path) could not be found. It may have been moved or deleted."
     }
 
+    /// Shown wherever an `.unlinked` row's missing Tiltfile path blocks
+    /// something — e.g. `WelcomeProjectRow.restartUnavailableReason`. Says
+    /// nothing is wrong with the project — because nothing is — and names
+    /// the way out, which is Relink. A plain `static let`, not keyed off
+    /// `self`, because unlike `brokenReason` this case carries no path to
+    /// report: `.unlinked` means Fulcrum never recorded one at all.
+    ///
+    /// Formerly `SidebarItem.unlinkedReason`; moved here when `SidebarItem`
+    /// was retired with the shared dashboard in Task 16 — this state's own
+    /// type is a better home for it than either of its two callers.
+    public static let unlinkedReason =
+        "This project's Tiltfile path isn't known — it was last seen before Fulcrum started tracking it. Use Relink… to point it at the Tiltfile."
+
     /// Classifies a recorded path against an existence check.
     ///
     /// `fileExists` is injected rather than called directly so this stays a

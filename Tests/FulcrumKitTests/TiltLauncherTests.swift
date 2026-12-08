@@ -219,10 +219,9 @@ private let binary = URL(filePath: "/opt/homebrew/bin/tilt")
 
     #expect(outcome == .exitedEarly(exitCode: 0, stderr: ""))
     let reported = try String(contentsOf: directory.url.appending(path: "cwd.txt"), encoding: .utf8)
-    #expect(
-        URL(filePath: reported.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath()
-            == directory.url.resolvingSymlinksInPath()
-    )
+    // realpath(3), not URL.resolvingSymlinksInPath(): from macOS 26 the latter
+    // no longer maps /var to /private/var, so a correct cwd compared unequal.
+    #expect(realPath(reported.trimmingCharacters(in: .whitespacesAndNewlines)) == realPath(directory.url.path))
 }
 
 @Test func theRealSpawnerCapturesStderrFromAFastFailure() async throws {
@@ -358,4 +357,10 @@ private final class TemporaryProject {
     deinit {
         try? FileManager.default.removeItem(at: url)
     }
+}
+
+private func realPath(_ path: String) -> String? {
+    guard let resolved = realpath(path, nil) else { return nil }
+    defer { free(resolved) }
+    return String(cString: resolved)
 }

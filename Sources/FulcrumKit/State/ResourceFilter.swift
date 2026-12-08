@@ -2,7 +2,11 @@ import Foundation
 
 /// The dashboard's filter-bar state: name search, disabled-resource
 /// visibility, and alert-priority ordering.
-public struct ResourceFilter: Sendable, Equatable {
+///
+/// `Codable` (added for Task 7) synthesizes cleanly: every stored property
+/// is a plain `String`/`Bool`, so unlike `LogScope` this needs no
+/// hand-written implementation.
+public struct ResourceFilter: Codable, Sendable, Equatable {
     /// Matched against a resource's name only (not its group) — tilt's own
     /// filter box is name-only, and matching more than the user typed is
     /// worse than matching less.
@@ -66,12 +70,29 @@ public struct ResourceFilter: Sendable, Equatable {
     /// explicit tiebreak makes the comparator a strict total order (no two
     /// elements ever compare equal), so the result is stable regardless of
     /// whatever algorithm `sorted` happens to use.
-    private static func stablePartitionAlertsOnTop(_ resources: [Resource]) -> [Resource] {
+    static func stablePartitionAlertsOnTop(_ resources: [Resource]) -> [Resource] {
         resources.enumerated()
             .sorted { lhs, rhs in
                 let lhsIsAlert = lhs.element.health == .error
                 let rhsIsAlert = rhs.element.health == .error
                 if lhsIsAlert != rhsIsAlert { return lhsIsAlert }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    /// Lifts groups containing at least one `.error` resource to the front,
+    /// preserving every other group's relative order, and preserving the
+    /// alerting groups' relative order among themselves — the group-level twin
+    /// of `stablePartitionAlertsOnTop(_:)` for `[Resource]`, needed because
+    /// `ResourceGroup.group(_:)` sorts groups alphabetically and resources by
+    /// tilt `order`, which otherwise erases the flat-list partition.
+    static func stablePartitionAlertsOnTop(_ groups: [ResourceGroup]) -> [ResourceGroup] {
+        groups.enumerated()
+            .sorted { lhs, rhs in
+                let lhsHasAlert = lhs.element.summary.error > 0
+                let rhsHasAlert = rhs.element.summary.error > 0
+                if lhsHasAlert != rhsHasAlert { return lhsHasAlert }
                 return lhs.offset < rhs.offset
             }
             .map(\.element)

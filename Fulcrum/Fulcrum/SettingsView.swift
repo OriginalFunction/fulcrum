@@ -11,6 +11,9 @@ struct SettingsView: View {
             Picker("Appearance", selection: $settings.appearance) {
                 ForEach(AppearanceMode.allCases, id: \.self) { Text($0.title).tag($0) }
             }
+            Picker("Interface text size", selection: $settings.interfaceTextSize) {
+                ForEach(InterfaceTextSize.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
             Picker("Menu bar icon", selection: $settings.iconMode) {
                 ForEach(MenuBarIconMode.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -19,6 +22,15 @@ struct SettingsView: View {
             }
             Picker("JSON blocks", selection: $settings.jsonPresentation) {
                 ForEach(JSONPresentation.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Section("Log text") {
+                Picker("Log text size", selection: $settings.logTextSize) {
+                    ForEach(LogTextSize.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+            }
+            Section("Resource tree") {
+                Toggle("Show disabled resources", isOn: $settings.showDisabled)
+                Toggle("Alerts on top", isOn: $settings.alertsOnTop)
             }
             // Scrollback against responsiveness, said out loud. The picker
             // alone would only offer four numbers and leave the user to work

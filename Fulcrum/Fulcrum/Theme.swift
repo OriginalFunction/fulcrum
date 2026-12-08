@@ -21,6 +21,11 @@ import FulcrumKit
 enum Theme {
     static let surface = Color(.surface)
     static let chrome = Color(.chrome)
+    /// Tahoe's split view supplies its floating glass. Painting an opaque
+    /// asset over it flattens the sidebar; retain the old fill on 14/15.
+    static var sidebarBackground: Color {
+        if #available(macOS 26, *) { .clear } else { chrome }
+    }
     static let separator = Color(.separator)
     static let textPrimary = Color(.textPrimary)
     static let textSecondary = Color(.textSecondary)
@@ -58,6 +63,12 @@ enum Theme {
     /// `.statusBuilding`'s amber would read as "this resource is building"
     /// to anyone who has learned the table's own colour language.
     static let focusHighlight = Color.accentColor.opacity(0.18)
+
+    /// A neutral fill for marked resources, beneath the active row's accent
+    /// tint. Full rectangular row backgrounds meet as one contiguous block;
+    /// only the active tint has rounded corners. Keep the two hues distinct
+    /// so bulk-action marks remain distinguishable from the open log scope.
+    static let markHighlight = textPrimary.opacity(0.22)
 
     /// A log line's severity tint, reusing the identical `statusError`/
     /// `statusPending` assets `color(for:)` uses for resource health — both
@@ -198,5 +209,53 @@ extension AppearanceMode {
         case .dark: .dark
         case .system: nil
         }
+    }
+}
+
+// Explicit scaling: macOS semantic fonts do not respond to dynamicTypeSize.
+// Only project/Dashboard roots install this value; Settings keeps system sizing.
+private struct InterfaceScaleKey: EnvironmentKey {
+    static let defaultValue: Double = 1
+}
+extension EnvironmentValues {
+    var interfaceScale: Double {
+        get { self[InterfaceScaleKey.self] }
+        set { self[InterfaceScaleKey.self] = newValue }
+    }
+}
+
+enum InterfaceTextStyle {
+    case body, headline, callout, caption, caption2, title3
+
+    var baseSize: Double {
+        switch self {
+        case .body, .headline: 13
+        case .callout: 12
+        case .caption, .caption2: 10
+        case .title3: 15
+        }
+    }
+}
+
+private struct InterfaceFont: ViewModifier {
+    @Environment(\.interfaceScale) private var scale
+    let size: Double
+    let weight: Font.Weight
+    let design: Font.Design
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: size * scale, weight: weight, design: design))
+    }
+}
+
+extension View {
+    func interfaceFont(_ style: InterfaceTextStyle = .body, weight: Font.Weight? = nil,
+                       design: Font.Design = .default) -> some View {
+        modifier(InterfaceFont(size: style.baseSize,
+                               weight: weight ?? (style == .headline ? .bold : .regular), design: design))
+    }
+
+    func interfaceFont(size: Double, weight: Font.Weight = .regular) -> some View {
+        modifier(InterfaceFont(size: size, weight: weight, design: .default))
     }
 }

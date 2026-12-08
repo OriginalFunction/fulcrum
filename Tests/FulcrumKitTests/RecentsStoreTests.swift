@@ -200,6 +200,68 @@ private func instance(port: Int, token: String = "t") -> TiltInstance {
     #expect(RecentsStore(storage: FileRecentsStorage(fileURL: file)).projects.isEmpty)
 }
 
+// MARK: - Scaffolded (New Tiltfile)
+
+@Test @MainActor func rememberingAScaffoldedTiltfileAddsAPortlessEntry() throws {
+    let store = RecentsStore(storage: storage())
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "newproj")
+
+    #expect(store.projects.count == 1)
+    let project = try #require(store.projects.first)
+    #expect(project.tiltfilePath == "/tmp/newproj/Tiltfile")
+    #expect(project.displayName == "newproj")
+    #expect(project.lastPort == 0)
+}
+
+@Test @MainActor func rememberingAScaffoldedTiltfileTwiceIsANoOp() throws {
+    let store = RecentsStore(storage: storage())
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "newproj")
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "renamed-before-second-call")
+
+    #expect(store.projects.count == 1)
+    #expect(store.projects.first?.displayName == "newproj")
+}
+
+@Test @MainActor func rememberingAScaffoldedTiltfilePersistsAcrossInstances() throws {
+    let shared = storage()
+    let store = RecentsStore(storage: shared)
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "newproj")
+
+    let reloaded = RecentsStore(storage: shared)
+    #expect(reloaded.projects.map(\.tiltfilePath) == ["/tmp/newproj/Tiltfile"])
+}
+
+/// Starting a scaffolded project must not leave two rows for the same file:
+/// the scaffold's portless row, and the freshly resolved, port-keyed one.
+///
+/// Mutating `updateResolvedName` to drop its merge step fails this — the
+/// count stays 2 instead of collapsing to 1.
+@Test @MainActor func startingAScaffoldedProjectMergesAwayItsScaffoldRow() throws {
+    let store = RecentsStore(storage: storage())
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "newproj")
+
+    store.remember(instance(port: 10370))
+    store.updateResolvedName("newproj", tiltfilePath: "/tmp/newproj/Tiltfile", forPort: 10370)
+
+    #expect(store.projects.count == 1)
+    let project = try #require(store.projects.first)
+    #expect(project.lastPort == 10370)
+    #expect(project.tiltfilePath == "/tmp/newproj/Tiltfile")
+}
+
+/// The merge must key on the resolved Tiltfile path, not merely "any
+/// portless row" — an unrelated scaffold for a different file must survive.
+@Test @MainActor func resolvingOneProjectLeavesAnUnrelatedScaffoldAlone() throws {
+    let store = RecentsStore(storage: storage())
+    store.remember(tiltfilePath: "/tmp/newproj/Tiltfile", displayName: "newproj")
+    store.remember(tiltfilePath: "/tmp/other/Tiltfile", displayName: "other")
+
+    store.remember(instance(port: 10370))
+    store.updateResolvedName("newproj", tiltfilePath: "/tmp/newproj/Tiltfile", forPort: 10370)
+
+    #expect(store.projects.contains { $0.tiltfilePath == "/tmp/other/Tiltfile" && $0.lastPort == 0 })
+}
+
 // MARK: - Relink (Feature 1)
 
 @Test @MainActor func relinkingPointsTheEntryAtItsNewTiltfile() throws {

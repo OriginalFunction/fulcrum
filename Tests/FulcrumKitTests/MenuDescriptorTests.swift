@@ -19,10 +19,29 @@ private func event(name: String, update: String, order: Int, group: String? = ni
     ))
 }
 
+/// A `ProjectModel` for `port`'s instance within `model`, reading the SAME
+/// `InstanceStore` the menu is built from — the second, independent reader
+/// the cross-surface tests below compare the menu against. Resolves the
+/// store's Tiltfile path first if it has none yet (`ProjectStore.sync`
+/// skips any store whose path hasn't resolved, and nothing in this file's
+/// fixtures ever calls `setResolvedTiltfile` on its own).
+///
+/// Until Task 16 this was `makeDashboard(for:) -> DashboardModel`, reading
+/// `model` app-wide rather than one project at a time — the shared
+/// dashboard these tests compare the menu against no longer exists, but the
+/// comparison itself (does the menu's derivation agree with the OTHER real
+/// surface deriving the same numbers from the same data) still needs a real
+/// second reader, not a mock.
 @MainActor
-private func makeDashboard(for model: AppModel) -> DashboardModel {
-    let recents = RecentsStore(storage: InMemoryRecentsStorage())
-    return DashboardModel(appModel: model, recents: recents)
+private func makeProjectModel(for model: AppModel, port: Int) -> ProjectModel {
+    let store = model.stores.first { $0.instance.webPort == port }!
+    if store.tiltfilePath == nil {
+        store.setResolvedTiltfile(path: "/menu-test/tilt-\(port)/Tiltfile", projectName: "tilt-\(port)")
+    }
+    let projectStore = ProjectStore()
+    projectStore.sync(with: model.stores)
+    let project = projectStore.projects.first { $0.tiltfilePath == store.tiltfilePath }!
+    return ProjectModel(project: project, store: projectStore, settings: model.settings)
 }
 
 @MainActor
@@ -166,20 +185,30 @@ private func failureNames(_ items: [MenuDescriptor.Item]) -> [String] {
     })
 }
 
-@Test @MainActor func alwaysIncludesTheStandardTail() {
+@Test(arguments: [true, false]) @MainActor
+func builtMenuContainsNoPlaceholderItems(tiltInstalled: Bool) {
     let model = makeModel()
-    let items = MenuDescriptor.build(from: model)
-    #expect(items.contains { if case .openDashboard = $0 { true } else { false } })
-    #expect(items.contains { if case .openTiltfile = $0 { true } else { false } })
-    #expect(items.contains { if case .settings = $0 { true } else { false } })
-    #expect(items.contains { if case .quit = $0 { true } else { false } })
+    model.tiltInstalled = tiltInstalled
+
+    // Assert the whole menu so an extra placeholder between implemented
+    // commands fails this test. Dashboard is inserted by MenuBarController
+    // immediately before Open Tiltfile, keeping those entry points together.
+    #expect(MenuDescriptor.build(from: model) == [
+        .status("No tilt instances running"),
+        .status(tiltInstalled
+            ? "Nothing running yet — use “Open Tiltfile…” below to start a project."
+            : "tilt isn't installed — get it from tilt.dev, then relaunch Fulcrum."),
+        .separator,
+        .openTiltfile(disabledReason: tiltInstalled ? nil : MenuDescriptor.tiltNotInstalledReason),
+        .separator, .settings, .quit
+    ])
 }
 
 /// The status menu is the always-available surface (Fulcrum's main menu bar
-/// only exists while the dashboard window is open) — this guards against
-/// `openTiltfile` regressing into a File-menu-only command by asserting it
-/// is present in the plain `MenuDescriptor.build(from:)` output with no
-/// window involved at all.
+/// only exists while at least one window — a project window or the welcome
+/// window — is open) — this guards against `openTiltfile` regressing into a
+/// File-menu-only command by asserting it is present in the plain
+/// `MenuDescriptor.build(from:)` output with no window involved at all.
 @Test @MainActor func openTiltfileAppearsEvenWithNothingRunning() {
     let items = MenuDescriptor.build(from: makeModel())
     #expect(items.contains { if case .openTiltfile = $0 { true } else { false } })
@@ -340,35 +369,35 @@ private func instanceGroups(_ items: [MenuDescriptor.Item]) -> [ResourceGroup]? 
     #expect(groups.isEmpty)
 }
 
-/// Compares against a live `DashboardModel.visibleGroups`, not a second call
+/// Compares against a live `ProjectModel.visibleGroups`, not a second call
 /// to `ResourceGroup.group` — otherwise this only proves the production code
-/// agrees with itself, and would still pass if the dashboard's own grouping
-/// broke.
+/// agrees with itself, and would still pass if a project window's own
+/// grouping broke.
 ///
-/// The dashboard is put in the state that shows everything it has (*Show
-/// disabled* on, nothing typed), because that is the view the menu is defined
-/// to equal: the menu always reports the instance's true totals, disabled
-/// included. See `MenuDescriptor.instanceGroups(for:)`. The fixture keeps a
-/// disabled resource because that is where the surfaces diverged in practice —
-/// with *Show disabled* on the strip and headers read `disabled=1`, and the
-/// menu read `disabled=0` over a shorter list.
-@Test @MainActor func groupSummariesInTheMenuMatchTheDashboardShowingEverything() throws {
+/// The project window is put in the state that shows everything it has
+/// (*Show disabled* on, nothing typed), because that is the view the menu is
+/// defined to equal: the menu always reports the instance's true totals,
+/// disabled included. See `MenuDescriptor.instanceGroups(for:)`. The fixture
+/// keeps a disabled resource because that is where the surfaces diverged in
+/// practice — with *Show disabled* on, the shared dashboard this replaced
+/// read `disabled=1` on its strip and headers, and the menu read `disabled=0`
+/// over a shorter list.
+@Test @MainActor func groupSummariesInTheMenuMatchAProjectWindowShowingEverything() throws {
     let model = makeModel()
     model.sync(with: [instance(port: 10350)])
     model.stores[0].apply(event(name: "ai-api", update: "ok", order: 1, group: "ai"))
     model.stores[0].apply(event(name: "ai-worker", update: "error", order: 2, group: "ai"))
     model.stores[0].apply(event(name: "ai-batch", update: "ok", order: 3, group: "ai", disabled: true))
 
-    let dashboard = makeDashboard(for: model)
-    dashboard.selectedSidebarID = "port-10350"
-    dashboard.filter.showDisabled = true
+    let project = makeProjectModel(for: model, port: 10350)
+    project.filter.showDisabled = true
 
     let groups = try #require(instanceGroups(MenuDescriptor.build(from: model)))
     let menuAI = try #require(groups.first { $0.name == "ai" })
-    let dashboardAI = try #require(dashboard.visibleGroups.first { $0.name == "ai" })
+    let projectAI = try #require(project.visibleGroups.first { $0.name == "ai" })
 
-    #expect(menuAI.resources.map(\.name) == dashboardAI.resources.map(\.name))
-    #expect(menuAI.summary == dashboardAI.summary)
+    #expect(menuAI.resources.map(\.name) == projectAI.resources.map(\.name))
+    #expect(menuAI.summary == projectAI.summary)
     #expect(menuAI.summary.total == 3)
     #expect(menuAI.summary.error == 1)
     #expect(menuAI.summary.disabled == 1)
@@ -380,16 +409,17 @@ private func instanceGroups(_ items: [MenuDescriptor.Item]) -> [ResourceGroup]? 
 /// The cross-surface test the `⊘` term's existence depends on. It walks the
 /// REAL menu path (`MenuDescriptor.build` → the `.instance` row's `groups` →
 /// each group's `summary`, which is what `MenuBarController.groupSummaryText`
-/// renders) and the REAL dashboard path (`DashboardModel.selectedSummary` and
-/// `visibleGroups`, which is what the status strip and the group headers
-/// render), on one `AppModel`, and requires every field to agree. Recomputing
-/// the same expression twice would prove nothing; these are two independently
-/// written derivations that disagreed in production.
+/// renders) and the REAL project-window path (`ProjectModel.summary` and
+/// `visibleGroups`, which is what that window's status strip and group
+/// headers render), on one `AppModel`, and requires every field to agree.
+/// Recomputing the same expression twice would prove nothing; these are two
+/// independently written derivations that disagreed in production — on the
+/// shared dashboard this replaced, before Task 16.
 ///
 /// Fails against the pre-fix code, which derived the menu from a plain
 /// `ResourceFilter()`: measured 3 enabled + 2 disabled gave `disabled=2
-/// total=5` on the dashboard and `disabled=0 total=3` in the menu.
-@Test @MainActor func theMenusCountsMatchTheDashboardShowingEverything() throws {
+/// total=5` on that dashboard and `disabled=0 total=3` in the menu.
+@Test @MainActor func theMenusCountsMatchAProjectWindowShowingEverything() throws {
     let model = makeModel()
     model.sync(with: [instance(port: 10350)])
     model.stores[0].setConnection(.live)
@@ -399,13 +429,12 @@ private func instanceGroups(_ items: [MenuDescriptor.Item]) -> [ResourceGroup]? 
     model.stores[0].apply(event(name: "web", update: "ok", order: 4, group: "web"))
     model.stores[0].apply(event(name: "web-db", update: "ok", order: 5, group: "web", disabled: true))
 
-    let dashboard = makeDashboard(for: model)
-    dashboard.selectedSidebarID = "port-10350"
-    dashboard.filter.showDisabled = true
+    let project = makeProjectModel(for: model, port: 10350)
+    project.filter.showDisabled = true
 
     let menu = try #require(instanceGroups(MenuDescriptor.build(from: model))).map(\.summary)
-    let strip = try #require(dashboard.selectedSummary)
-    let headers = dashboard.visibleGroups.map(\.summary)
+    let strip = project.summary
+    let headers = project.visibleGroups.map(\.summary)
 
     #expect(menu.reduce(0) { $0 + $1.total } == strip.total)
     #expect(menu.reduce(0) { $0 + $1.error } == strip.error)
@@ -424,29 +453,29 @@ private func instanceGroups(_ items: [MenuDescriptor.Item]) -> [ResourceGroup]? 
     #expect(strip.healthy == 1)
 }
 
-/// The menu is built from the instance, not from whatever state a dashboard
-/// window happens to be left in — it has no filter bar and could not explain a
-/// number that moved for reasons invisible in the menu. This is the guard on
-/// the decision recorded in `MenuDescriptor.instanceGroups(for:)`: a future
-/// "just read `dashboard.filter`" would satisfy the test above and fail here.
-@Test @MainActor func theMenuIgnoresWhateverFilterTheDashboardIsLeftIn() throws {
+/// The menu is built from the instance, not from whatever state a project
+/// window happens to be left in — it has no filter bar and could not explain
+/// a number that moved for reasons invisible in the menu. This is the guard
+/// on the decision recorded in `MenuDescriptor.instanceGroups(for:)`: a
+/// future "just read the project window's filter" would satisfy the test
+/// above and fail here.
+@Test @MainActor func theMenuIgnoresWhateverFilterAProjectWindowIsLeftIn() throws {
     let model = makeModel()
     model.sync(with: [instance(port: 10350)])
     model.stores[0].setConnection(.live)
     model.stores[0].apply(event(name: "ai-api", update: "ok", order: 1, group: "ai"))
     model.stores[0].apply(event(name: "ai-batch", update: "ok", order: 2, group: "ai", disabled: true))
 
-    let dashboard = makeDashboard(for: model)
-    dashboard.selectedSidebarID = "port-10350"
-    dashboard.filter.showDisabled = true
+    let project = makeProjectModel(for: model, port: 10350)
+    project.filter.showDisabled = true
     let showingEverything = try #require(instanceGroups(MenuDescriptor.build(from: model)))
 
-    dashboard.filter.showDisabled = false
-    dashboard.filter.query = "nothing matches this"
-    dashboard.toggleCollapse("ai")
+    project.filter.showDisabled = false
+    project.filter.query = "nothing matches this"
+    project.toggleCollapse("ai")
 
     #expect(try #require(instanceGroups(MenuDescriptor.build(from: model))) == showingEverything)
-    #expect(dashboard.visibleGroups.isEmpty, "the dashboard really was filtered down to nothing")
+    #expect(project.visibleGroups.isEmpty, "the project window really was filtered down to nothing")
 }
 
 /// The instance row's own summary text is a fourth surface counting the same
@@ -522,5 +551,5 @@ private func plainResource(name: String, order: Int) -> Resource {
 
     #expect(resourceItems.count == 50)
     #expect(resourceItems == expectedNames)
-    #expect(items.last == .status("…and 3 more — open the dashboard"))
+    #expect(items.last == .status("…and 3 more — open the project window to see the rest"))
 }

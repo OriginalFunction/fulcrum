@@ -149,7 +149,16 @@ extension JSONBlock {
     /// matching close — can't turn the rest of the buffer into one runaway
     /// "block". When the cap is hit, detection gives up on that opener and
     /// falls back to plain `.line` rows instead.
-    private static let maxBlockLines = 200
+    ///
+    /// INTERNAL, not `private`: this is also the margin
+    /// `IncrementalRowDetector` relies on to decide which rows are safe to
+    /// commit permanently. An opener more than `maxBlockLines` lines before
+    /// the buffer's current end is guaranteed a FINAL answer (it either
+    /// closes or hits this cap) using only lines already in the buffer — see
+    /// that type's doc comment for the full argument. Sharing the constant
+    /// rather than duplicating the number is what keeps that argument true by
+    /// construction instead of by two files agreeing to stay in sync.
+    static let maxBlockLines = 200
 
     /// Groups `lines` into `LogRow`s, detecting JSON objects — single-line
     /// or multi-line — by tracking brace depth in one forward pass and then

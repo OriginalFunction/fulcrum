@@ -152,7 +152,7 @@ private let emptyResourceList = Data("""
     let store = makeStore()
     let session = Data("""
     {"items":[{"metadata":{"name":"Tiltfile"},
-     "status":{"tiltfileKey":"/Users/dev/src/northwind/Tiltfile"}}]}
+     "status":{"tiltfileKey":"/Users/dev/src/northwind/Tiltfile","tiltStartTime":"2026-12-07T12:00:00Z"}}]}
     """.utf8)
 
     let supervisor = InstanceSupervisor(store: store) { instance in
@@ -161,6 +161,7 @@ private let emptyResourceList = Data("""
     }
     _ = await supervisor.runOnce()
 
+    #expect(store.startedAt == (try Date.ISO8601FormatStyle().parse("2026-12-07T12:00:00Z")))
     #expect(store.projectName == "northwind")
     #expect(store.displayName == "northwind")
     // Task 13/14: the raw path is kept alongside the derived name — Tilt

@@ -35,4 +35,39 @@ public protocol LogStreaming: Sendable {
     /// `tiltActionFailureMessage(for:)` mapping renders them for the UI
     /// without a second error taxonomy.
     func stream(instance: TiltInstance, tail: Int) -> AsyncThrowingStream<LogLine, any Error>
+
+    /// One-shot history for `scope`: replays up to `tail` retained lines and
+    /// returns, rather than following. No `--follow` is ever passed for this
+    /// path — the child exits on its own once it has printed what it has,
+    /// which is what makes this `async throws -> [LogLine]` instead of a
+    /// stream.
+    ///
+    /// A narrow `scope` passes every one of its resource names to the CLI,
+    /// positionally; a whole-instance `scope` passes none, the same as
+    /// `stream(instance:tail:)` never does.
+    ///
+    /// **Every returned line is guaranteed to satisfy `scope.matches(_:)`**,
+    /// however loose the underlying fetch is. Measured against live tilt
+    /// v0.36.3 on a real 49-resource instance: asking for one resource by
+    /// name still returned lines for two others never asked for (see
+    /// `LogStreamer.tiltLogsHistoryArguments`'s doc comment for the exact
+    /// numbers, and for why the same holds when several names are passed at
+    /// once). The resource names are a yield hint to the CLI, not a filter —
+    /// any conformer must filter its own raw result before returning it.
+    /// Skipping that is a visible correctness bug, not a rounding error: a
+    /// tab scoped to `{tenant-service}` would render lines from
+    /// `platform-backend`.
+    ///
+    /// `tail` follows `stream(instance:tail:)`'s own rule: not optional, not
+    /// decorative, and a non-positive value is rejected rather than run
+    /// unbounded.
+    ///
+    /// A HARD requirement, deliberately with no default implementation. An
+    /// earlier version of this protocol shipped one — a throwing stub that
+    /// let a test double built before `history` existed keep compiling
+    /// without ever implementing it, a landmine that only went off at
+    /// runtime, on whichever test happened to be the first to call it. Every
+    /// conformer must supply its own implementation now, which turns a
+    /// missing one into a build failure instead of a surprise later.
+    func history(instance: TiltInstance, scope: LogScope, tail: Int) async throws -> [LogLine]
 }

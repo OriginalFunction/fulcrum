@@ -4,9 +4,8 @@ import FulcrumKit
 /// The one place a Tiltfile gets opened and launched from Fulcrum.
 ///
 /// Three surfaces reach this: the status menu's "Open Tiltfile…" (the
-/// always-available one — Fulcrum is an accessory app whose main menu bar
-/// only exists while the dashboard window is open), the app menu's ⌘O for
-/// when the dashboard is open, and the sidebar's "Start" on a Recent row.
+/// always-available one), the app menu's ⌘O for when a project or welcome
+/// window is open, and the welcome window's "Start" on a Recent row.
 /// All three call `launch(tiltfilePath:using:)` — there is exactly one
 /// launch path, and exactly one place a failure becomes an alert, so the
 /// three can never drift into showing different copy for the same
@@ -58,11 +57,11 @@ enum OpenTiltfileCommand {
     /// second, parallel mapping to keep in sync.
     ///
     /// A plain modal `NSAlert` (mirroring `presentConfirmation` in
-    /// `InstanceToolbarView.swift`) rather than a SwiftUI `.alert` bound to
-    /// some view's state: the status menu's call site may have no dashboard
-    /// window mounted at all, so an alert that only works when a window's
-    /// view happens to be presented is not "an alert on failure", it is
-    /// "an alert on failure sometimes."
+    /// `InspectorView.swift`) rather than a SwiftUI `.alert` bound to some
+    /// view's state: the status menu's call site may have no project window
+    /// mounted at all, so an alert that only works when a window's view
+    /// happens to be presented is not "an alert on failure", it is "an
+    /// alert on failure sometimes."
     static func launch(tiltfilePath: String, using launcher: TiltLauncher) async {
         do {
             try await launcher.launch(tiltfilePath: tiltfilePath)
