@@ -386,7 +386,7 @@ private struct ProjectInspector: View {
             Text("Tiltfile")
                 .interfaceFont(.caption2, weight: .semibold)
                 .foregroundStyle(Theme.textSecondary)
-            Text(tiltfilePath)
+            Text(tiltfilePath.abbreviatedPath)
                 .interfaceFont(.caption)
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(1)

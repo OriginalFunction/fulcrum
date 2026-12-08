@@ -59,7 +59,11 @@ struct ProjectWindow: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             ResourceTreeView(model: model)
-                .navigationSplitViewColumnWidth(min: 180, ideal: layout.initialSidebarWidth, max: 320)
+                .navigationSplitViewColumnWidth(
+                    min: ProjectWindowLayout.minimumColumnWidth,
+                    ideal: layout.initialSidebarWidth,
+                    max: ProjectWindowLayout.maximumSidebarWidth
+                )
                 .background {
                     GeometryReader { geometry in
                         Color.clear.onChange(of: geometry.size.width, initial: true) { _, width in
@@ -69,10 +73,23 @@ struct ProjectWindow: View {
                 }
         } detail: {
             VStack(spacing: 0) {
+                TabStripView(model: model)
                 TabContentView(model: model, router: logRouter, settings: settings)
                 statusStrip
             }
-            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            // minWidth is already 0 so the collapsed inspector split can
+            // settle its width. The log pane's ideal height depends on that
+            // width, and the default minimum is the ideal, so each pass
+            // dirties layout again (AppKit's 300-iteration warning on macOS
+            // 27 while the inspector is hidden). A zero minimum lets the
+            // window's height win in that state. With the inspector open the
+            // ideal minimum is what lets the split settle, so it stays.
+            .frame(
+                minWidth: 0,
+                maxWidth: .infinity,
+                minHeight: layout.isInspectorVisible ? nil : 0,
+                maxHeight: .infinity
+            )
             .inspector(isPresented: $layout.isInspectorVisible) {
                 InspectorView(
                     model: model,
@@ -81,7 +98,11 @@ struct ProjectWindow: View {
                     instanceActionCoordinator: instanceActionCoordinator,
                     tiltLauncher: tiltLauncher
                 )
-                .inspectorColumnWidth(min: 180, ideal: layout.initialInspectorWidth, max: 400)
+                .inspectorColumnWidth(
+                    min: ProjectWindowLayout.minimumColumnWidth,
+                    ideal: layout.initialInspectorWidth,
+                    max: ProjectWindowLayout.maximumInspectorWidth
+                )
                 .background {
                     GeometryReader { geometry in
                         Color.clear.onChange(of: geometry.size.width, initial: true) { _, width in
@@ -93,16 +114,11 @@ struct ProjectWindow: View {
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
-            // NavigationSplitView supplies the native sidebar toggle. Keep
-            // tabs in the principal area so there is only one chrome row.
-            if #available(macOS 26.0, *) {
-                logTabsToolbar.sharedBackgroundVisibility(.hidden)
-            } else {
-                logTabsToolbar
-            }
+            // NavigationSplitView supplies the native sidebar toggle;
+            // the principal area is free to display the window title.
             ToolbarItem(placement: .primaryAction) {
                 Button("Inspector", systemImage: "sidebar.right") {
-                    layout.isInspectorVisible.toggle()
+                    layout.setInspectorVisible(!layout.isInspectorVisible)
                 }
                 .help(layout.isInspectorVisible ? "Hide Inspector" : "Show Inspector")
                 .accessibilityValue(layout.isInspectorVisible ? "Shown" : "Hidden")
@@ -142,16 +158,6 @@ struct ProjectWindow: View {
             Button("OK", role: .cancel) { instanceActionCoordinator.clearFailure() }
         } message: {
             Text(instanceActionCoordinator.lastFailure?.message ?? "")
-        }
-    }
-
-    private var logTabsToolbar: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            TabStripView(model: model)
-                // Literal proposals only: measured tab/viewport widths must
-                // never feed back into toolbar sizing. Overflow scrolls and
-                // exposes the fixed-slot All panes menu inside the strip.
-                .frame(minWidth: 160, idealWidth: 420, maxWidth: 640, alignment: .leading)
         }
     }
 
@@ -238,6 +244,10 @@ final class ProjectWindowLayout {
     let initialSidebarWidth: CGFloat
     let initialInspectorWidth: CGFloat
     var isInspectorVisible: Bool
+    /// Runs before `isInspectorVisible` changes so the window can grow to
+    /// the shown floor first. A layout pass at the hidden floor, with the
+    /// inspector already presented, is the constraint crash.
+    @ObservationIgnored var onInspectorVisibilityChange: ((Bool) -> Void)?
     /// Last width that has been still for `settledWidthDelay`, or the value
     /// loaded from the saved layout. A drag that is still inside the delay
     /// lives in `pendingSidebarWidth` until the delay elapses or a close
@@ -274,12 +284,21 @@ final class ProjectWindowLayout {
         return storedInspectorWidth
     }
 
+    /// Both columns share this minimum. The detail column holds whatever
+    /// width the sidebar currently has, so the shown window floor is twice
+    /// the sidebar maximum plus the inspector maximum — see
+    /// `ProjectWindowMetrics`. 260 and 340 keep that sum at 860. Wider
+    /// published maximums (320 and 400) would hold 1040.
+    nonisolated static let minimumColumnWidth: CGFloat = 180
+    nonisolated static let maximumSidebarWidth: CGFloat = 260
+    nonisolated static let maximumInspectorWidth: CGFloat = 340
+
     static func clampedSidebarWidth(_ width: CGFloat) -> CGFloat {
-        width.isFinite ? min(max(width, 180), 320) : 220
+        width.isFinite ? min(max(width, minimumColumnWidth), maximumSidebarWidth) : 220
     }
 
     static func clampedInspectorWidth(_ width: CGFloat) -> CGFloat {
-        width.isFinite ? min(max(width, 180), 400) : 220
+        width.isFinite ? min(max(width, minimumColumnWidth), maximumInspectorWidth) : 220
     }
 
     init(_ saved: ProjectLayout) {
@@ -290,6 +309,13 @@ final class ProjectWindowLayout {
         isInspectorVisible = saved.isInspectorVisible
     }
 
+    /// The one way the inspector is shown or hidden. The callback sees the
+    /// new value before the property changes.
+    func setInspectorVisible(_ visible: Bool) {
+        onInspectorVisibilityChange?(visible)
+        isInspectorVisible = visible
+    }
+
     func recordSidebarWidth(_ width: CGFloat, isVisible: Bool) {
         // Sub-minimum frames belong to collapse animations, not user widths.
         // Clearing the pending sample here drops a width that was still
@@ -297,7 +323,7 @@ final class ProjectWindowLayout {
         // keeps the last settled width rather than the in-between frame.
         sidebarWidthCommit?.cancel()
         sidebarWidthCommit = nil
-        guard isVisible, width.isFinite, width >= 180 else {
+        guard isVisible, width.isFinite, width >= Self.minimumColumnWidth else {
             pendingSidebarWidth = nil
             return
         }
@@ -315,7 +341,7 @@ final class ProjectWindowLayout {
     func recordInspectorWidth(_ width: CGFloat, isVisible: Bool) {
         inspectorWidthCommit?.cancel()
         inspectorWidthCommit = nil
-        guard isVisible, width.isFinite, width >= 180 else {
+        guard isVisible, width.isFinite, width >= Self.minimumColumnWidth else {
             pendingInspectorWidth = nil
             return
         }

@@ -93,27 +93,18 @@ import Testing
 }
 
 @Test func theRealProbeReportsAnUntouchedPortAsFree() {
-    // This used to bind an ephemeral port, close it, and re-probe that same
-    // port number expecting it free. That is a genuine TOCTOU race, not a
-    // narrow window that a smaller sleep would fix: the moment between
-    // close() and the next `isPortFree()` call is exactly when the kernel is
-    // free to hand that port to someone else — plausibly another test's own
-    // `LocalListener()` binding to port 0 concurrently, since swift-testing
-    // runs tests in parallel and every such listener draws from the same
-    // ephemeral range. Reported failing once in 45 runs; not fixable by
-    // shrinking the window because the race is inherent to reusing a port we
-    // ourselves just freed.
-    //
-    // This checks the real probe's positive case a different way: a fixed,
-    // high, non-ephemeral port this test never binds or unbinds itself. That
-    // removes the self-induced close-then-reprobe transition entirely, which
-    // was the actual cause of the flake. It is not a zero-probability
-    // guarantee — some unrelated process could in principle already hold
-    // this exact port — but that is an ordinary environmental assumption
-    // (the same one every test in this file already makes about ports 1024
-    // through 65535 being generally available on a dev machine), not a race
-    // this test creates by its own actions.
-    #expect(PortAllocator.isPortFree(65_533) == true)
+    // Use IANA-unassigned ports away from common dev servers and below
+    // macOS's default ephemeral range (49152–65535). The old 65533 candidate
+    // was inside that range and could be busy with a connection in TIME_WAIT.
+    // Do not allocate and release a port before probing it: another test
+    // could claim it in between. Try a few candidates in case an unrelated
+    // process holds one, but require a positive result from the real probe.
+    // Registry: https://www.iana.org/assignments/service-names-port-numbers/
+    let candidates = [43_187, 45_781, 48_397]
+    #expect(
+        candidates.contains { PortAllocator.isPortFree($0) },
+        "No candidate port was free (\(candidates)); all are busy or the real probe failed"
+    )
 }
 
 @Test func theRealProbeRejectsPortsOutsideTheValidRange() {

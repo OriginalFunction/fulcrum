@@ -72,7 +72,7 @@ struct TabContentView: View {
             Image(systemName: "exclamationmark.triangle")
             Text("\(TabStripView.title(for: scope)) is no longer part of this project. Showing its retained logs.")
         }
-        .font(.caption2)
+        .interfaceFont(.caption2)
         .foregroundStyle(Theme.textSecondary)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
@@ -95,9 +95,10 @@ struct TabContentView: View {
     private var emptyStripView: some View {
         VStack(spacing: 6) {
             Text("No panes open")
+                .interfaceFont()
                 .foregroundStyle(Theme.textSecondary)
             Text("Select the project in the tree to open All Logs.")
-                .font(.caption)
+                .interfaceFont(.caption)
                 .foregroundStyle(Theme.textSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

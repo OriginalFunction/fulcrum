@@ -185,6 +185,11 @@ public final class ProjectModel {
         tabs.close(id)
     }
 
+    /// Reorders the same collection that selection and layout persistence read.
+    public func moveTab(_ id: LogTab.ID, to index: Int) {
+        tabs.move(id, to: index)
+    }
+
     /// Closes every closable tab except `id` — thin forward to
     /// `TabSet.closeOthers(_:)`, matching `closeTab(_:)`'s shape and reason
     /// for existing.

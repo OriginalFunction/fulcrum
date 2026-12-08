@@ -365,13 +365,13 @@ extension TiltLaunchError {
         case let .pathNotAbsolute(path):
             return path.isEmpty
                 ? "No Tiltfile was chosen."
-                : "A Tiltfile must be given by its full path, got: \"\(path)\""
+                : "A Tiltfile must be given by its full path, got: \"\(path.abbreviatedPath)\""
         case let .tiltfileMissing(path):
-            return "There is no Tiltfile at \(path)."
+            return "There is no Tiltfile at \(path.abbreviatedPath)."
         case .noFreePort:
             return "Could not find a free port to start tilt on."
         case let .spawnFailed(binary, reason):
-            return "Could not launch \(binary.path): \(reason)"
+            return "Could not launch \(binary.path.abbreviatedPath): \(reason)"
         case let .tiltExitedImmediately(exitCode, stderr):
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty

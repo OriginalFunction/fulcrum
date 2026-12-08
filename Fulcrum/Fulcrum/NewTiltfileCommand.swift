@@ -60,7 +60,7 @@ enum NewTiltfileCommand {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Tiltfile Already Exists"
-        alert.informativeText = "“\(existingFile.path)” already exists. Choose an empty directory, or use “Open…” to open it directly."
+        alert.informativeText = "“\(existingFile.path.abbreviatedPath)” already exists. Choose an empty directory, or use “Open…” to open it directly."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         alert.runModal()

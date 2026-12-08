@@ -78,10 +78,9 @@ public struct ProjectLayout: Codable, Sendable, Equatable {
         self.activeTabIndex = activeTabIndex
     }
 
-    /// A first launch's sidebar width, before the user has ever dragged it —
-    /// matches Task 9's `.navigationSplitViewColumnWidth(min: 180, ideal:
-    /// 220, max: 320)`, so the remembered default and the split view's own
-    /// starting point agree.
+    /// A first launch's sidebar width, before the user has ever dragged it.
+    /// This is the split view's ideal sidebar width, so the remembered
+    /// default and the split view's own starting point agree.
     public static let defaultSidebarWidth: Double = 220
 
     /// A first launch's inspector width. No measured figure exists for this

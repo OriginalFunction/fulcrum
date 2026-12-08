@@ -301,7 +301,7 @@ final class ProjectWindowController: NSObject {
             layout: layout
         )
 
-        let created = NSWindow(
+        let created = ProjectWindowNSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -313,7 +313,6 @@ final class ProjectWindowController: NSObject {
         // split/inspector hosts must not resize it during layout restoration.
         hosting.sizingOptions = []
         created.contentViewController = hosting
-        created.contentMinSize = NSSize(width: 620, height: 380)
         // Assigning contentViewController discards the init's contentRect —
         // AppKit resizes to the hosting controller's fitting size, so the
         // size is set again, after, rather than trusted to survive that
@@ -322,6 +321,12 @@ final class ProjectWindowController: NSObject {
         // retired it).
         created.setContentSize(NSSize(width: 900, height: 600))
         created.center()
+        // Sets the floor before frame autosave and the persisted frame.
+        // `contentMinSize` alone does not hold it. See `ProjectWindowMetrics`.
+        created.adoptInspectorVisibility(layout.isInspectorVisible)
+        layout.onInspectorVisibilityChange = { [weak created] visible in
+            created?.adoptInspectorVisibility(visible, capGrowth: true)
+        }
         // Per-project, not the shared name `DashboardWindowController` uses —
         // every project window would otherwise fight over one saved frame.
         created.setFrameAutosaveName("ProjectWindow.\(project.id)")
@@ -775,7 +780,181 @@ final class ProjectWindowController: NSObject {
     }
 }
 
+/// Content floor for a project window.
+///
+/// `contentMinSize` does not hold that floor. The header on `minSize` says
+/// it is ignored when the window uses Auto Layout. Accessibility `AXSize`
+/// calls `setFrame`, which AppKit does not clamp to `contentMinSize` and
+/// which never asks `windowWillResize`; the frame is then only grown back
+/// to the split view's own required minimum (440×284 before the layout-loop
+/// fix, 440×120 once the detail column's minimum height is zero). A native
+/// bottom-right drag does not stop there either: with that minimum at zero
+/// the pointer can set the frame to the size it asked for (102×102) and the
+/// content overflows it. `sizingOptions = []` keeps the hosting view from
+/// resizing the window during restoration. It does not floor these paths.
+///
+/// With the inspector shown, 620 is still too narrow. At the default 220pt
+/// column widths the split holds 660, and a live resize below that —
+/// origin/main crashed at 655×445, the 620 floor crashed at 634×434 —
+/// exceeds AppKit's "Update Constraints in Window" limit. A widened column
+/// holds its current width, not its minimum, and the detail column holds
+/// the sidebar's width, so the crash line is twice the sidebar plus the
+/// inspector. Lowering the holding priority, the minimum thickness, or the
+/// compression resistance during the resize does not move that line: SwiftUI
+/// puts it back before the constraint solve. The shown floor is therefore
+/// the constant worst case, sidebar max plus that same width for the detail
+/// plus inspector max. Those maximums are 260 and 340 so the floor is 860
+/// rather than the 1040 the previous 320 and 400 would require. It is not
+/// read from the live or saved column widths.
+///
+/// Persisted frames and `setFrameAutosaveName` go through
+/// `setFrame(_:display:)`, which does not call the three-argument method,
+/// so both methods clamp.
+enum ProjectWindowMetrics {
+    static let minimumContentSize = NSSize(width: 620, height: 380)
+
+    /// Worst case the split will hold with the inspector shown: the sidebar
+    /// at its maximum, the detail column at that same width, and the
+    /// inspector at its maximum. See `ProjectWindowLayout` for the numbers.
+    static let inspectorShownMinimumContentWidth: CGFloat =
+        ProjectWindowLayout.maximumSidebarWidth * 2 + ProjectWindowLayout.maximumInspectorWidth
+
+    static func minimumContentSize(inspectorVisible: Bool) -> NSSize {
+        NSSize(
+            width: inspectorVisible ? inspectorShownMinimumContentWidth : minimumContentSize.width,
+            height: minimumContentSize.height
+        )
+    }
+
+    static func minimumFrameSize(of window: NSWindow, inspectorVisible: Bool) -> NSSize {
+        let content = minimumContentSize(inspectorVisible: inspectorVisible)
+        return window.frameRect(forContentRect: NSRect(origin: .zero, size: content)).size
+    }
+
+    /// Grows `proposed` up to the minimum frame. A left-edge or bottom-edge
+    /// change keeps the opposite edge where it was; a right-edge or top-edge
+    /// change keeps the origin. That matches a bottom-right drag and an
+    /// `AXSize` change, both of which pin the top-left.
+    static func clamping(_ proposed: NSRect, toMinimumFrame minimum: NSSize, current: NSRect) -> NSRect {
+        var rect = proposed
+        if rect.width < minimum.width {
+            let extra = minimum.width - rect.width
+            if abs(rect.maxX - current.maxX) < 1, abs(rect.minX - current.minX) >= 1 {
+                rect.origin.x -= extra
+            }
+            rect.size.width = minimum.width
+        }
+        if rect.height < minimum.height {
+            let extra = minimum.height - rect.height
+            if abs(rect.maxY - current.maxY) < 1, abs(rect.minY - current.minY) >= 1 {
+                rect.origin.y -= extra
+            }
+            rect.size.height = minimum.height
+        }
+        return rect
+    }
+}
+
+/// `setFrame` clamp for programmatic resizes, including the persisted frame
+/// and frame autosave. Live drags are clamped in `windowWillResize` because
+/// that loop does not come through here.
+final class ProjectWindowNSWindow: NSWindow {
+    /// Shown inspector uses the wider floor. Set before the view presents
+    /// the inspector, so layout never sees a window in the crashing gap.
+    /// Read by `windowWillResize`. Not a measured size.
+    private(set) var inspectorVisible = false
+
+    /// Re-entry with the rect already chosen means AppKit is applying it.
+    /// A different rect is a new request and is clamped again. Passing
+    /// every re-entry through would let a nested smaller frame bypass the
+    /// floor.
+    private var frameBeingApplied: NSRect?
+
+    /// While the inspector is being presented, a follow-up `setFrame` must
+    /// not grow past the shown floor. The presentation animates for a
+    /// fraction of a second after `isInspectorVisible` changes, and those
+    /// frames would otherwise add the detail width on top of the floor
+    /// (620 grew to 1300). A window that was already wider keeps its width.
+    /// Nil outside that presentation. Live drags do not come through
+    /// `setFrame`, so the ceiling does not stop a user resize.
+    private var growthCeiling: CGFloat?
+    private var growthCeilingToken = 0
+
+    func adoptInspectorVisibility(_ visible: Bool, capGrowth: Bool = false) {
+        inspectorVisible = visible
+        contentMinSize = ProjectWindowMetrics.minimumContentSize(inspectorVisible: visible)
+        let minimum = ProjectWindowMetrics.minimumFrameSize(of: self, inspectorVisible: visible)
+        if capGrowth, visible {
+            growthCeilingToken += 1
+            let token = growthCeilingToken
+            growthCeiling = max(frame.width, minimum.width)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.growthCeilingToken == token else { return }
+                self.growthCeiling = nil
+            }
+        }
+        let next = ProjectWindowMetrics.clamping(frame, toMinimumFrame: minimum, current: frame)
+        if !next.equalTo(frame) {
+            setFrame(next, display: false)
+        }
+    }
+
+    override func setFrame(_ frameRect: NSRect, display displayFlag: Bool) {
+        apply(frameRect, display: displayFlag, animate: false)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display displayFlag: Bool, animate animateFlag: Bool) {
+        // With `animate` false this method is defined as the two-argument
+        // one. Calling super here would re-enter that override.
+        if !animateFlag {
+            apply(frameRect, display: displayFlag, animate: false)
+            return
+        }
+        apply(frameRect, display: displayFlag, animate: true)
+    }
+
+    private func apply(_ frameRect: NSRect, display displayFlag: Bool, animate animateFlag: Bool) {
+        if let frameBeingApplied, frameRect.equalTo(frameBeingApplied) {
+            if animateFlag {
+                super.setFrame(frameRect, display: displayFlag, animate: true)
+            } else {
+                super.setFrame(frameRect, display: displayFlag)
+            }
+            return
+        }
+        var next = clamped(frameRect)
+        if let growthCeiling, next.width > growthCeiling + 0.5 {
+            next.size.width = growthCeiling
+        }
+        let previous = frameBeingApplied
+        frameBeingApplied = next
+        if animateFlag {
+            super.setFrame(next, display: displayFlag, animate: true)
+        } else {
+            super.setFrame(next, display: displayFlag)
+        }
+        frameBeingApplied = previous
+    }
+
+    private func clamped(_ frameRect: NSRect) -> NSRect {
+        ProjectWindowMetrics.clamping(
+            frameRect,
+            toMinimumFrame: ProjectWindowMetrics.minimumFrameSize(of: self, inspectorVisible: inspectorVisible),
+            current: frame
+        )
+    }
+}
+
 extension ProjectWindowController: NSWindowDelegate {
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        let visible = (sender as? ProjectWindowNSWindow)?.inspectorVisible ?? layout.isInspectorVisible
+        let minimum = ProjectWindowMetrics.minimumFrameSize(of: sender, inspectorVisible: visible)
+        return NSSize(
+            width: max(frameSize.width, minimum.width),
+            height: max(frameSize.height, minimum.height)
+        )
+    }
+
     /// The shared dashboard's `DashboardWindowController.windowWillClose`
     /// (retired in Task 16) recorded why this is explicit rather than left
     /// to some other cleanup path: whatever survives a close is not

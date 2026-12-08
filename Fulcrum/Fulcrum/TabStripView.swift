@@ -2,33 +2,18 @@ import SwiftUI
 import AppKit
 import FulcrumKit
 
-/// The project window's tab strip — one row over `model.tabs.tabs`, sitting
-/// in the unified window toolbar (`ProjectWindow`). Its horizontal scroll
-/// area keeps overflow out of the window's sidebar and inspector controls.
-///
-/// `ScrollView(.horizontal) { HStack }` rather than a `List`/`Section`: this
-/// is a flat, one-dimensional row with no headers, so it has none of the
-/// collapse/expand structure that tripped `NSTableView`'s 0-to-N diffing bug
-/// in `ResourceTreeView` (Task 12's carried warning). It also gets overflow
-/// scrolling for free — the strip must scroll rather than crush a dozen tabs
-/// down to unreadable slivers, which an `HStack` alone (no `ScrollView`)
-/// would do under a fixed-width parent.
-///
-/// Every interaction routes through `ProjectModel`
-/// (`activateTab(_:)`/`closeTab(_:)`), never `model.tabs` directly and never
-/// local `@State` mirroring which tab is active — see
-/// `ProjectModel.selection`'s doc comment for the divergence a prior spike
-/// hit doing exactly that. `ProjectModel.closeTab(_:)` is a new one-line
-/// wrapper added alongside this view for the same reason `activateTab(_:)`
-/// already existed: so every strip call site reads the same way, even though
-/// `tabs` being a public `let` means reaching in directly would not itself
-/// have been a correctness bug.
+/// A full-width editor tab row in the detail column. Layout owns equal
+/// widths; measured geometry is used only for overflow visibility and events.
 struct TabStripView: View {
     @Bindable var model: ProjectModel
     @State private var menuRouter = TabMenuRouter()
     /// Bumps so a newer reveal supersedes one already queued. Not a size.
     @State private var revealTicket = 0
     @State private var hasOverflow = false
+    @Environment(\.interfaceScale) private var interfaceScale
+
+    private var tabHeight: CGFloat { 28 * interfaceScale }
+    private var minimumTabWidth: CGFloat { 110 * interfaceScale }
 
     /// The character budget `LogScopeTitle` joins resource names against
     /// before it starts collapsing them to `"name +N"`. `FulcrumKit` cannot
@@ -42,10 +27,11 @@ struct TabStripView: View {
     private static let titleBudget = 28
 
     var body: some View {
-        HStack(spacing: 2) {
+        TabBarLayout(minimumContentWidth: CGFloat(model.tabs.tabs.count) * minimumTabWidth,
+                     menuWidth: 24 * interfaceScale, height: tabHeight) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 1) {
+                    EqualTabLayout(height: tabHeight) {
                         ForEach(model.tabs.tabs) { tab in
                             let scopeTitle = LogScopeTitle(scope: tab.scope, budget: Self.titleBudget)
                             TabStripItem(
@@ -58,12 +44,19 @@ struct TabStripView: View {
                                     : scopeTitle.fullResourceNames.joined(separator: ", "),
                                 isActive: tab.id == model.tabs.activeID,
                                 activate: { model.activateTab(tab.id) },
-                                close: { model.closeTab(tab.id) }
+                                close: { model.closeTab(tab.id) },
+                                height: tabHeight
                             )
                             .id(tab.id)
+                            .contentShape(Rectangle())
                         }
                     }
-                    .padding(.horizontal, 4)
+                    // containerRelativeFrame uses the scroll viewport's layout
+                    // proposal directly, without GeometryReader or @State.
+                    // The custom Layout divides that proposal in one pass.
+                    .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in
+                        max(width, CGFloat(model.tabs.tabs.count) * minimumTabWidth)
+                    }
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: TabContentWidthKey.self, value: geometry.size.width)
@@ -85,10 +78,20 @@ struct TabStripView: View {
                 .onChange(of: model.tabs.tabs.map(\.id)) { _, _ in
                     scheduleReveal(using: proxy)
                 }
+                .onChange(of: hasOverflow) { _, _ in
+                    scheduleReveal(using: proxy)
+                }
+                .onChange(of: interfaceScale) { _, _ in
+                    scheduleReveal(using: proxy)
+                }
                 .overlayPreferenceValue(TabHitRegionsKey.self) { regions in
                     GeometryReader { geometry in
                         TabMenuEventBridge(router: menuRouter, regions: regions.mapValues {
-                            TabMenuRegion(rect: geometry[$0.bounds], makeMenu: $0.makeMenu)
+                            TabMenuRegion(rect: geometry[$0.bounds], makeMenu: $0.makeMenu, close: $0.close, moveHere: $0.moveHere)
+                        }, activateTabAtIndex: { [model] index in
+                            guard model.tabs.tabs.indices.contains(index) else { return false }
+                            model.activateTab(model.tabs.tabs[index].id)
+                            return true
                         })
                     }
                     // The bridge only listens; it must not sit in the hit-test
@@ -97,8 +100,8 @@ struct TabStripView: View {
                     .allowsHitTesting(false)
                 }
             }
-            // Reserve this slot even when every tab fits. Geometry changes
-            // only visibility, never the strip's or toolbar item's size.
+            // Layout reserves a slot only when the minimum-width tabs overflow.
+            // Measured geometry controls visibility, never the slot's width.
             Menu {
                 ForEach(model.tabs.tabs) { tab in
                     Button {
@@ -116,7 +119,8 @@ struct TabStripView: View {
             }
             .menuIndicator(.hidden)
             .menuStyle(.borderlessButton)
-            .frame(width: 24, height: 26)
+            .interfaceFont(size: 10)
+            .frame(width: 24 * interfaceScale, height: tabHeight)
             .accessibilityLabel("All panes")
             .help("Show all open panes")
             .disabled(!hasOverflow || model.tabs.tabs.isEmpty)
@@ -124,21 +128,26 @@ struct TabStripView: View {
             .allowsHitTesting(hasOverflow)
             .accessibilityHidden(!hasOverflow)
         }
-        // Fill the width the toolbar item proposes. That proposal is the
-        // static frame on the principal item in `ProjectWindow`.
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 26)
+        .frame(height: tabHeight)
+        .background { TabBarBackground() }
+        // SwiftUI's ShapeStyle background overload extends into safe areas.
+        // Bound every fill to this row so it cannot paint the title bar.
+        .clipped()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Log panes")
+        .accessibilityAddTraits(.isTabBar)
     }
 
     /// Scrolls the active tab into view with `anchor: nil`: the smallest
     /// move that makes it wholly visible, and a no-op when it already is.
     /// A fixed `.trailing` anchor re-pinned every selection.
     ///
-    /// Hit-region anchors are not a visibility test. The `HStack` is eager,
+    /// Hit-region anchors are not a visibility test. The layout is eager,
     /// so it reports a bounds anchor for every tab, including ones scrolled
     /// out of the viewport.
     ///
-    /// The call is deferred one turn so it runs after the toolbar has sized
+    /// The call is deferred one turn so it runs after the scroll view has sized
     /// the strip. Doing it inside the first layout pass scrolled a strip
     /// that was still as wide as its contents, then the item's real width
     /// left the active tab outside the viewport.
@@ -165,6 +174,65 @@ struct TabStripView: View {
     }
 }
 
+/// The viewport proposal alone decides whether the chevron needs space.
+/// When tabs fit, the scroll view reaches the detail column's trailing edge.
+/// No overflow observation or measured dimension is a layout input.
+private struct TabBarLayout: Layout {
+    let minimumContentWidth: CGFloat
+    let menuWidth: CGFloat
+    let height: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: proposal.width ?? minimumContentWidth, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let trailingWidth = bounds.width < minimumContentWidth ? menuWidth : 0
+        let viewportWidth = max(0, bounds.width - trailingWidth)
+        subviews[0].place(at: bounds.origin, anchor: .topLeading,
+                          proposal: ProposedViewSize(width: viewportWidth, height: height))
+        subviews[1].place(at: CGPoint(x: bounds.minX + viewportWidth, y: bounds.minY),
+                          anchor: .topLeading,
+                          proposal: ProposedViewSize(width: menuWidth, height: height))
+    }
+}
+
+/// A recessed version of the existing chrome colour in either appearance.
+/// The active tab uses unmodified Theme.chrome, exactly like LogFilterBarView.
+private struct TabBarBackground: View {
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Rectangle().fill(Theme.chrome).brightness(-0.035)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(Theme.textPrimary.opacity(0.18))
+                    .frame(height: 1 / displayScale)
+            }
+            .allowsHitTesting(false)
+    }
+}
+
+/// All children receive the same width from a finite layout proposal.
+/// No measured dimensions escape this pass or feed observable state.
+private struct EqualTabLayout: Layout {
+    let height: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: proposal.width ?? 0, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let width = bounds.width / CGFloat(subviews.count)
+        for (index, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX + CGFloat(index) * width, y: bounds.minY),
+                          anchor: .topLeading,
+                          proposal: ProposedViewSize(width: width, height: bounds.height))
+        }
+    }
+}
+
 /// Read-only content width. It is compared with the viewport to toggle
 /// opacity; no measured dimension is ever used as a layout input.
 private struct TabContentWidthKey: PreferenceKey {
@@ -174,8 +242,7 @@ private struct TabContentWidthKey: PreferenceKey {
     }
 }
 
-/// One compact tab with a selected wash and accent underline. Only the close
-/// glyph hides: its labelled button stays available to keyboard and AX users.
+/// The close glyph hides visually, but its button remains keyboard/AX reachable.
 private struct TabStripItem: View {
     @Bindable var model: ProjectModel
     let menuRouter: TabMenuRouter
@@ -188,25 +255,29 @@ private struct TabStripItem: View {
     let isActive: Bool
     let activate: () -> Void
     let close: () -> Void
+    let height: CGFloat
+    @Environment(\.interfaceScale) private var interfaceScale
+    @Environment(\.displayScale) private var displayScale
     @FocusState private var isFocused: Bool
     @FocusState private var isCloseFocused: Bool
     @State private var isHovered = false
+    @GestureState private var isDragging = false
 
     var body: some View {
-        HStack(spacing: 4) {
+        ZStack(alignment: .leading) {
             Button {
                 isFocused = true
                 activate()
             } label: {
                 Text(title)
-                    .interfaceFont(size: 12)
+                    .interfaceFont(size: 12, weight: isActive ? .medium : .regular)
                     .italic(tab.isPreview)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 180)
+                    .frame(maxWidth: .infinity)
                     .foregroundStyle(isActive ? Theme.textPrimary : Theme.textSecondary)
-                    .padding(.leading, 10)
-                    .frame(height: 26)
+                    .padding(.horizontal, 26 * interfaceScale)
+                    .frame(height: height)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -241,9 +312,9 @@ private struct TabStripItem: View {
 
             Button(action: close) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .semibold))
+                    .interfaceFont(size: 9, weight: .semibold)
                     .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 22, height: 26)
+                    .frame(width: 24 * interfaceScale, height: height)
                     .contentShape(Rectangle())
                     .opacity(isActive || isHovered || isFocused || isCloseFocused ? 1 : 0)
             }
@@ -254,24 +325,46 @@ private struct TabStripItem: View {
             .help("Close \(title)")
             .accessibilityAction(.showMenu) { menuRouter.showMenu(for: tab.id) }
         }
-        .frame(height: 26)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
         .background {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(Color.primary.opacity(isActive ? 0.07 : 0))
-        }
-        .onHover { isHovered = $0 }
-        .help(tooltip)
-        .overlay(alignment: .bottom) {
             if isActive {
-                Rectangle().fill(Color.accentColor).frame(height: 2)
+                Rectangle().fill(Theme.chrome)
+            } else {
+                TabBarBackground()
             }
         }
+        .overlay {
+            if isHovered && !isActive {
+                Theme.textPrimary.opacity(0.05).allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Theme.textPrimary.opacity(0.18))
+                .frame(width: 1 / displayScale)
+                .padding(.vertical, 4)
+                .allowsHitTesting(false)
+        }
+        .clipped()
+        .onHover { isHovered = $0 }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6)
+                .updating($isDragging) { _, dragging, _ in dragging = true }
+                .onEnded { value in
+                    menuRouter.reorder(tab.id, horizontalOffset: value.translation.width)
+                }
+        )
+        .opacity(isDragging ? 0.7 : 1)
+        .help(tooltip)
         .opacity(tab.isAvailable ? 1 : 0.5)
         // The router stores `makeMenu`, so capture only the model and tab.
         // `close` captures the strip and its router state, forming a cycle.
         .anchorPreference(key: TabHitRegionsKey.self, value: .bounds) { [model, tab] bounds in
             [tab.id: TabHitRegion(bounds: bounds, makeMenu: { [model, tab] in
                 TabContextMenu.make(model: model, tab: tab)
+            }, close: { [model, tab] in model.closeTab(tab.id) }, moveHere: { [model, tab] source in
+                guard let index = model.tabs.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+                model.moveTab(source, to: index)
             })]
         }
     }
@@ -364,6 +457,8 @@ private struct TabCommand: Identifiable {
 private struct TabHitRegion {
     let bounds: Anchor<CGRect>
     let makeMenu: () -> NSMenu
+    let close: () -> Void
+    let moveHere: (UUID) -> Void
 }
 
 private struct TabHitRegionsKey: PreferenceKey {
@@ -376,10 +471,12 @@ private struct TabHitRegionsKey: PreferenceKey {
 private struct TabMenuRegion {
     let rect: CGRect
     let makeMenu: () -> NSMenu
+    let close: () -> Void
+    let moveHere: (UUID) -> Void
 }
 
 /// One monitor per strip, owned by the bridge's make/dismantle lifetime.
-/// Toolbar customization intercepts SwiftUI context menus on real buttons.
+/// Native pointer menus share the keyboard and accessibility commands.
 /// AXShowMenu, custom AX actions and Shift-F10 expose the same commands.
 @MainActor
 private final class TabMenuRouter {
@@ -389,10 +486,13 @@ private final class TabMenuRouter {
     nonisolated(unsafe) private var monitor: Any?
     private weak var view: TabMenuBridgeView?
     private var regions: [UUID: TabMenuRegion] = [:]
+    private var activateTabAtIndex: ((Int) -> Bool)?
 
-    func update(view: TabMenuBridgeView, regions: [UUID: TabMenuRegion]) {
+    func update(view: TabMenuBridgeView, regions: [UUID: TabMenuRegion],
+                activateTabAtIndex: @escaping (Int) -> Bool) {
         self.view = view
         self.regions = regions
+        self.activateTabAtIndex = activateTabAtIndex
     }
 
     /// Backstop for a representable that is dropped without
@@ -411,13 +511,25 @@ private final class TabMenuRouter {
 
     func start() {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
-            guard event.type == .rightMouseDown || event.modifierFlags.contains(.control),
-                  let self, let view = self.view, view.window != nil, view.window === event.window,
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
+            guard let self, let view = self.view, view.window != nil, view.window === event.window,
                   !view.isHiddenOrHasHiddenAncestor else { return event }
+            if event.type == .keyDown {
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if modifiers == .command, let key = event.charactersIgnoringModifiers,
+                   let number = Int(key), (1...9).contains(number),
+                   self.activateTabAtIndex?(number - 1) == true { return nil }
+                return event
+            }
+            guard event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+                    || (event.type == .otherMouseDown && event.buttonNumber == 2) else { return event }
             let point = view.convert(event.locationInWindow, from: nil)
             guard view.visibleRect.contains(point),
                   let region = self.regions.values.first(where: { $0.rect.contains(point) }) else { return event }
+            if event.type == .otherMouseDown {
+                region.close()
+                return nil
+            }
             NSMenu.popUpContextMenu(region.makeMenu(), with: event, for: view)
             return nil
         }
@@ -428,6 +540,15 @@ private final class TabMenuRouter {
         monitor = nil
         view = nil
         regions.removeAll()
+        activateTabAtIndex = nil
+    }
+
+    /// Anchor geometry routes a drag to its destination; it never sizes a view.
+    func reorder(_ id: UUID, horizontalOffset: CGFloat) {
+        guard let source = regions[id] else { return }
+        let x = source.rect.midX + horizontalOffset
+        guard let destination = regions.values.min(by: { abs($0.rect.midX - x) < abs($1.rect.midX - x) }) else { return }
+        destination.moveHere(id)
     }
 
     func showMenu(for id: UUID) {
@@ -441,17 +562,18 @@ private final class TabMenuRouter {
 private struct TabMenuEventBridge: NSViewRepresentable {
     let router: TabMenuRouter
     let regions: [UUID: TabMenuRegion]
+    let activateTabAtIndex: (Int) -> Bool
 
     func makeNSView(context: Context) -> TabMenuBridgeView {
         let view = TabMenuBridgeView()
         view.router = router
-        router.update(view: view, regions: regions)
+        router.update(view: view, regions: regions, activateTabAtIndex: activateTabAtIndex)
         router.start()
         return view
     }
 
     func updateNSView(_ nsView: TabMenuBridgeView, context: Context) {
-        router.update(view: nsView, regions: regions)
+        router.update(view: nsView, regions: regions, activateTabAtIndex: activateTabAtIndex)
     }
 
     static func dismantleNSView(_ nsView: TabMenuBridgeView, coordinator: ()) {

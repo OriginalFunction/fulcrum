@@ -487,3 +487,60 @@ struct TabSetRestoreTests {
         #expect(set.tabs.first?.scope == scope)
     }
 }
+
+// MARK: - Reordering
+
+@Test @MainActor func movingTabsInBothDirectionsPreservesIdentityAndSelection() throws {
+    let set = TabSet()
+    set.open(scope("a"), pinned: true)
+    set.open(scope("b"), pinned: false)
+    let original = set.tabs
+    let active = set.activeID
+
+    set.move(original[0].id, to: 2)
+    #expect(set.tabs == [original[1], original[2], original[0]])
+    #expect(set.activeID == active)
+
+    set.move(original[0].id, to: 0)
+    #expect(set.tabs == original)
+    #expect(set.activeID == active)
+}
+
+@Test @MainActor func invalidTabMovesLeaveTheCollectionUnchanged() {
+    let set = TabSet()
+    set.open(scope("a"), pinned: true)
+    let original = set.tabs
+    let active = set.activeID
+    set.move(UUID(), to: 0)
+    set.move(original[0].id, to: -1)
+    set.move(original[0].id, to: original.count)
+    set.move(original[0].id, to: 0)
+    #expect(set.tabs == original)
+    #expect(set.activeID == active)
+    set.closeAll()
+    set.move(original[0].id, to: 0)
+    #expect(set.tabs.isEmpty)
+    #expect(set.activeID == nil)
+}
+
+@Test @MainActor func reorderedTabsRoundTripThroughThePersistedLayout() throws {
+    let set = TabSet()
+    set.open(scope("a"), pinned: true)
+    set.open(scope("b"), pinned: false)
+    let active = try #require(set.activeID)
+    set.move(active, to: 0)
+    let defaults = TestUserDefaults.fresh()
+    let layout = ProjectLayout(
+        openTabs: set.tabs.map { TabSnapshot(scope: $0.scope, isPreview: $0.isPreview) },
+        activeTabIndex: set.tabs.firstIndex { $0.id == active }
+    )
+    layout.save(tiltfilePath: "/rig/Tiltfile", to: defaults)
+
+    let saved = ProjectLayout.load(tiltfilePath: "/rig/Tiltfile", from: defaults)
+    let restored = TabSet()
+    restored.restore(from: saved.openTabs.map { ($0.scope, $0.isPreview) })
+    restored.activate(restored.tabs[try #require(saved.activeTabIndex)].id)
+    #expect(restored.tabs.map(\.scope) == set.tabs.map(\.scope))
+    #expect(restored.tabs.map(\.isPreview) == set.tabs.map(\.isPreview))
+    #expect(restored.activeID == restored.tabs[0].id)
+}

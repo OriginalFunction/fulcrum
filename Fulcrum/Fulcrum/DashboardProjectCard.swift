@@ -27,7 +27,7 @@ struct DashboardProjectCard: View {
                             .accessibilityLabel("Tiltfile missing")
                     }
                 }
-                Text(row.tiltfilePath ?? "Tiltfile path not yet known")
+                Text(row.tiltfilePath?.abbreviatedPath ?? "Tiltfile path not yet known")
                     .interfaceFont(.caption).foregroundStyle(Theme.textSecondary)
                     .lineLimit(1).truncationMode(.middle)
                     .help(row.tiltfilePath ?? "")

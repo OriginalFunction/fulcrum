@@ -130,6 +130,16 @@ public final class TabSet {
         activeID = id
     }
 
+    /// Moves a pane to its final zero-based position without changing its
+    /// identity, preview state or selection. Invalid requests are no-ops.
+    public func move(_ id: LogTab.ID, to index: Int) {
+        guard tabs.indices.contains(index),
+              let source = tabs.firstIndex(where: { $0.id == id }),
+              source != index else { return }
+        let tab = tabs.remove(at: source)
+        tabs.insert(tab, at: index)
+    }
+
     /// Closes every tab except `id` — the tab strip's "Close Others". A
     /// no-op for an unknown id.
     ///
